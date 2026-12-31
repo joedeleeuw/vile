@@ -10,16 +10,30 @@ pub const HIDDEN: [str; 32] = [
     "Library/Cookies", ".mozilla", ".config/google-chrome", ".config/chromium"
 ]
 
-priv fn real(path: str) -> Option<str> needs { std.sys.Fs } { (try std.sys.Fs.resolve(path)).ok() }
+priv const START: str = "start the program in a sandbox"
 
-priv fn hidden_paths() -> Vec<(str, bool)> needs { std.sys.Env, std.sys.Fs } {
+/// The real path behind `path` and whether it is a folder, or nothing when there is no such file.
+priv fn real(path: str) -> Option<(str, bool)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let found = std.sys.Fs.resolve(path)?
+        let kind = std.sys.Fs.stat(found)?.kind
+        return .Some((found, kind is .Dir))
+    } catch {
+        problem => if problem.kind is .NotFound || problem.kind is .NotDir { .None } else { fail problem }
+    }
+}
+
+priv fn home_folder() -> str needs { std.sys.Env } fails { vile.Error } {
+    if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") { return home }
+    fail .Io { doing: "find your home folder, to keep it out of sight", path: "HOME", reason: "that variable does not hold a full path" }
+}
+
+priv fn hidden_paths() -> Vec<(str, bool)> needs { std.sys.Env, std.sys.Fs } fails { vile.Error } {
     let out: Vec<(str, bool)> = []
-    let home = std.sys.Env.var("HOME") ?? ""
-    if home.is_empty() { return out }
+    let home = home_folder()?
     for i in 0..HIDDEN.len {
-        let .Some(path) = real(std.path.join(home, HIDDEN[i])) else { continue }
-        let .Ok(found) = try std.sys.Fs.stat(path) else { continue }
-        out.push((path, found.kind is .Dir))
+        let found = real(std.path.join(home, HIDDEN[i])) catch { problem => fail io_failure("hide a file from the sandbox", problem) }
+        if found is .Some(hidden) { out.push(hidden.clone()) }
     }
     out
 }
@@ -43,7 +57,7 @@ priv const MAC_SERVICES: [str; 20] = [
     "com.apple.bsd.dirhelper", "com.apple.FSEvents", "com.apple.SecurityServer", "com.apple.cfprefsd.daemon", "com.apple.cfprefsd.agent"
 ]
 
-priv fn seatbelt(root: str, program: str) -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn seatbelt(root: str, program: str, hidden: Vec<(str, bool)>) -> str {
     let services = ["(global-name ${quoted(MAC_SERVICES[i])})" for i in 0..MAC_SERVICES.len]
     let rules: Vec<str> = [
         "(version 1)", "(deny default)"
@@ -57,7 +71,6 @@ priv fn seatbelt(root: str, program: str) -> str needs { std.sys.Env, std.sys.Fs
         "(allow network* (subpath ${quoted(root)}))"
         "(allow file-read*)"
     ]
-    let hidden = hidden_paths()
     for (path, _) in hidden { rules.push("(deny file-read* (subpath ${quoted(path)}))") }
     if own_folder(program, hidden) is .Some(own) { rules.push("(allow file-read* (subpath ${quoted(own)}))") }
     rules.push("(allow file-write* (subpath ${quoted(root)}))")
@@ -67,9 +80,8 @@ priv fn seatbelt(root: str, program: str) -> str needs { std.sys.Env, std.sys.Fs
 
 priv fn add(mut args: Vec<str>, more: [str]) { for i in 0..more.len { args.push(more[i].clone()) } }
 
-priv fn bubblewrap(root: str, program: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+priv fn bubblewrap(root: str, program: str, hidden: Vec<(str, bool)>) -> Vec<str> {
     let args: Vec<str> = ["--ro-bind", "/", "/"]
-    let hidden = hidden_paths()
     for (path, folder) in hidden {
         if folder { add(mut args, ["--tmpfs", path.clone()]) } else { add(mut args, ["--ro-bind", "/dev/null", path.clone()]) }
     }
@@ -87,16 +99,20 @@ priv fn bubblewrap(root: str, program: str) -> Vec<str> needs { std.sys.Env, std
 
 /// Puts a sandbox around a command. Fails when this system has none that works.
 priv fn sandboxed(program: str, args: Vec<str>, root: str) -> (str, Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { vile.Error } {
-    let doing = "start the program in a sandbox"
-    let inside = real(root) ?? root.clone()
-    let resolved = real(program) ?? program.clone()
-    let start = if own_folder(resolved, hidden_paths()).is_some() { resolved } else { program.clone() }
+    let inside = std.sys.Fs.resolve(root) catch { problem => fail io_failure(START, problem) }
+    let resolved = std.sys.Fs.resolve(program) catch { problem => fail io_failure(START, problem) }
+    let hidden = hidden_paths()?
+    let start = if own_folder(resolved, hidden).is_some() { resolved } else { program.clone() }
     let (tool, around): (str, Vec<str>) = match std.os.target() {
-        .MacOs => ("/usr/bin/sandbox-exec", ["-p", seatbelt(inside, start)])
-        .Linux => (std.sys.which("bwrap", .BinaryOnly) ?? "", bubblewrap(inside, start))
-        other => fail .Io { doing, path: program.clone(), reason: "there is no sandbox for $other" }
+        .MacOs => ("/usr/bin/sandbox-exec", ["-p", seatbelt(inside, start, hidden)])
+        .Linux => {
+            let .Some(found) = std.sys.which("bwrap", .BinaryOnly) else {
+                fail .Io { doing: START, path: "bwrap", reason: "it is not installed. On Debian and Ubuntu the package is bubblewrap" }
+            }
+            (found, bubblewrap(inside, start, hidden))
+        }
+        other => fail .Io { doing: START, path: program.clone(), reason: "there is no sandbox for $other" }
     }
-    if tool.is_empty() { fail .Io { doing, path: "bwrap", reason: "it is not installed. On Debian and Ubuntu the package is bubblewrap" } }
     around.push(start)
     around.append_move(args.clone())
     (tool, around)

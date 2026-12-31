@@ -63,6 +63,18 @@ pub fn secrets_around() -> Vec<vile.Secret> needs { std.sys.Env } {
     out
 }
 
+/// Names of variables, yours or `given` ones, that sound secret but hold too little to look for.
+/// Their values can end up in a recording. So can the name of this computer, if that is too short.
+pub fn too_short(given: Vec<Variable>) -> Vec<str> needs { std.sys.Env } fails { vile.Error } {
+    let all = given.clone()
+    for entry in std.sys.Env.vars_bytes() {
+        all.push(Variable { name: std.bytes.Bytes.into_str_lossy(entry.key.clone()), value: std.bytes.Bytes.into_str_lossy(entry.value.clone()) })
+    }
+    let out = [one.name.clone() for one in all if sounds_secret(one.name) && !one.value.trim().is_empty() && one.value.trim().len() < vile.MIN_SECRET_BYTES]
+    if host_name()?.len() < vile.MIN_SECRET_BYTES { out.push("the name of this computer") }
+    out
+}
+
 /// What must stay out of this agent's recordings: its own secrets, and everything with a secret-sounding name.
 pub fn Agent.all_secrets(agent: Agent) -> Vec<vile.Secret> needs { std.sys.Env } {
     let out = agent.secrets.clone()
@@ -102,9 +114,10 @@ priv fn put(mut vars: Vec<Variable>, name: str, value: str) {
     vars.push(Variable { name: name.clone(), value: value.clone() })
 }
 
-priv fn variables(agent: Agent, made: Box) -> Vec<str> needs { std.sys.Env } {
+priv fn variables(agent: Agent, made: Box) -> Vec<str> needs { std.sys.Env } fails { vile.Error } {
     let vars: Vec<Variable> = []
-    put(mut vars, "PATH", std.sys.Env.var("PATH") ?? "/usr/bin:/bin")
+    let .Some(path) = std.sys.Env.var("PATH") else { fail .Io { doing: "start the program", path: "PATH", reason: "that variable is not set" } }
+    put(mut vars, "PATH", path)
     put(mut vars, "TMPDIR", made.tmp)
     put(mut vars, "NO_BROWSER", "1")
     put(mut vars, "GIT_TERMINAL_PROMPT", "0")

@@ -34,6 +34,14 @@ priv fn refusal(line: str, problem: vile.Error) -> Option<str> {
     .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32600,\"message\":${std.json.encode("vile: ${problem.explain()}")}}}")
 }
 
+priv fn whole(heard: vile.Heard) -> str fails { vile.Error } {
+    match heard {
+        .Line { text } => text.clone()
+        .BadUtf8 { .. } => fail .Io { doing: "read the app's lines", path: "<stdin>", reason: "one is not UTF-8" }
+        _ => fail .Io { doing: "read the app's lines", path: "<stdin>", reason: "one is over ${vile.MAX_LINE_BYTES} bytes" }
+    }
+}
+
 priv fn play(options: Play) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { vile.Error } {
     let text = text_of(options.file)?
     if is_model(text) { fail .BadRecording { detail: "it holds model calls, and there is no program to play. Use vile.ModelPlayer in a test" } }
@@ -42,7 +50,7 @@ priv fn play(options: Play) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { vi
     let lines = vile.LineReader.new()
     while read_input(mut lines)? is .Some(heard) {
         for one in heard {
-            let .Line { text: line } = one else { fail .Protocol { detail: "the app sent a line that is not UTF-8 or is too long" } }
+            let line = whole(one)?
             match try player.hear(line) {
                 .Ok(answers) => say(answers, options.chunk)?
                 .Err(problem) => {
@@ -73,7 +81,7 @@ priv fn fake(options: Fake) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { vi
     let agent = vile.FakeAgent.new(protocol_of(options.protocol), turns)
     let lines = vile.LineReader.new()
     while read_input(mut lines)? is .Some(heard) {
-        for one in heard { if one is .Line { text } { say(agent.hear(text), 0)? } }
+        for one in heard { say(agent.hear(whole(one)?), 0)? }
     }
     0
 }
@@ -83,18 +91,20 @@ priv struct Tapped {
     secrets: Vec<vile.Secret>
     places: Vec<vile.Place>
     protocol: Option<vile.Protocol>
+    broken: bool
     steps: Vec<vile.Step>
     saved: u64
 }
 
 priv fn note(mut tapped: Tapped, side: vile.Side, heard: Vec<vile.Heard>) needs { std.sys.Stdio } {
     for one in heard {
-        match one {
-            .Line { text } | .BadUtf8 { text } => {
-                if side is .App { learn(mut tapped, text) }
-                tapped.steps.push(vile.Step { from: side, line: text.clone() })
-            }
-            _ => std.sys.Stdio.eprintln("vile: a line was too long, so the recording misses it")
+        if tapped.broken { return }
+        if one is .Line { text } {
+            if side is .App { learn(mut tapped, text) }
+            tapped.steps.push(vile.Step { from: side, line: text.clone() })
+        } else {
+            tapped.broken = true
+            std.sys.Stdio.eprintln("vile: line ${tapped.steps.len() + 1} is not UTF-8, or is over ${vile.MAX_LINE_BYTES} bytes. vile still passes everything on, but the recording stops here")
         }
     }
 }
@@ -102,18 +112,19 @@ priv fn note(mut tapped: Tapped, side: vile.Side, heard: Vec<vile.Heard>) needs 
 priv fn learn(mut tapped: Tapped, line: str) {
     let .Some(value) = json(line) else { return }
     let params = value.get("params") catch { NotFound => return }
-    if tapped.protocol.is_none() {
-        tapped.protocol = .Some(match (try params.get("protocolVersion")) {
-            .Ok(version) => if "$version" == "2" { .AcpV2 } else { .AcpV1 }
-            .Err(_) => .Codex
-        })
+    if (try value.get("method")) is .Ok(.Str { value: "initialize" }) {
+        tapped.protocol = match (try params.get("protocolVersion")) {
+            .Ok(version) => if "$version" == "1" { .Some(.AcpV1) } else if "$version" == "2" { .Some(.AcpV2) } else { .None }
+            .Err(_) => .Some(.Codex)
+        }
     }
     if (try params.get("cwd")) is .Ok(.Str { value: folder }) { tapped.places.push(vile.Place { path: folder.clone(), label: vile.WORK }) }
 }
 
 priv fn save_tapped(mut tapped: Tapped) needs { std.sys.Fs } fails { vile.Error } {
     if tapped.saved == tapped.steps.len() { return }
-    let recording = vile.Recording { protocol: tapped.protocol ?? .AcpV1, steps: tapped.steps.clone() }
+    let .Some(protocol) = tapped.protocol else { return }
+    let recording = vile.Recording { protocol, steps: tapped.steps.clone() }
     recording.clean(tapped.secrets.view_of(), tapped.places.view_of())?
     vile_cli.live.save(tapped.file, recording, tapped.secrets.view_of())?
     tapped.saved = tapped.steps.len()
@@ -130,7 +141,8 @@ priv fn tap(options: Tap) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env,
     let secrets = vile_cli.live.secrets_around()
     for name in options.secret_env { secrets.push(secret(name)?) }
     let _ = vile.redact("", secrets.view_of())?
-    let tapped = Tapped { file: options.file.clone(), secrets, places: vile_cli.live.places_around()?, protocol: .None, steps: [], saved: 0 }
+    let tapped = Tapped { file: options.file.clone(), secrets, places: vile_cli.live.places_around()?, protocol: .None, broken: false, steps: [], saved: 0 }
+    warn_of_short([])?
     let command = std.sys.Command {
         program: options.command[0].clone(), args: [options.command[i].clone() for i in 1..options.command.len()], cwd: ""
         stdout: .Capture, stderr: .Inherit, timeout_ns: 0
@@ -142,17 +154,21 @@ priv fn tap(options: Tap) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env,
     match outcome {
         .Err(problem) => {
             child.abort()
-            save_tapped(mut tapped)?
+            if (try save_tapped(mut tapped)) is .Err(second) { complain(second.explain()) }
             fail problem
         }
         .Ok(_) => ()
     }
     let exit = child.wait() catch { problem => fail broken("wait for the agent", problem) }
     save_tapped(mut tapped)?
+    let missing = if tapped.protocol.is_none() {
+        "nothing was saved, because the app never sent `initialize` in a protocol that vile knows"
+    } else if tapped.broken { "the recording stops after line ${tapped.steps.len()}" } else { "" }
+    if !missing.is_empty() { complain(missing) }
     match exit {
-        .Code { code } => code
+        .Code { code } => if code == 0 && !missing.is_empty() { 1 } else { code }
         .Signal { number } => 128 + number
-        .Unknown => 1
+        .Unknown => fail .Io { doing: "wait for the agent", path: "waitpid", reason: "the system did not say how it ended" }
     }
 }
 

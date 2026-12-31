@@ -67,6 +67,8 @@ expect 1 "$vile" record no.json -p hi --secret-env NOT_SET_ANYWHERE -- "$vile" f
 holds 'NOT_SET_ANYWHERE: that variable is not set' err
 PIN=1234 expect 1 env PIN=1234 "$vile" record no.json -p hi --secret-env PIN -- "$vile" fake
 holds 'PIN is shorter than 6 bytes' err
+expect 0 env SOME_TOKEN=abc "$vile" record short.json -p hi --env OTHER_KEY=12 -- "$vile" fake
+holds 'not kept out, because it is shorter than 6 bytes: .*OTHER_KEY' err; holds 'SOME_TOKEN' err
 expect 1 "$vile" record no.json -p hi
 expect 1 "$vile" record no.json -p hi -- no-such-program
 holds 'it was not found' err
@@ -111,6 +113,20 @@ holds '"from": "Agent"' cut.json
 passed "a stopped run stops its agent, and a killed tap keeps what it heard"
 
 expect 7 "$vile" tap status.json -- sh -c 'echo hello; exit 7'
+holds 'nothing was saved, because the app never sent' err
+missing status.json
+expect 1 "$vile" tap status.json -- echo hello
+echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' > first
+"$vile" tap holed.json -- sh -c 'read a; echo one; printf "\377\n"; echo three' < first > out 2> err
+[ "$?" = 1 ] || { failed=1; echo "FAIL: a recording with a hole should end with 1"; }
+holds 'three' out; holds 'the recording stops after line 2' err
+expect 0 "$vile" audit holed.json
+lacks 'three' holed.json
+printf '\377\n' > first
+"$vile" fake < first > out 2> err
+[ "$?" = 1 ] || { failed=1; echo "FAIL: the fake agent should refuse a line that is not UTF-8"; }
+holds 'one is not UTF-8' err
+passed "tap and fake say what they cannot use"
 expect 0 "$vile" replay --json acp.json
 holds '"stop":"Done"' out
 echo '{"format_version":1}' > old.json

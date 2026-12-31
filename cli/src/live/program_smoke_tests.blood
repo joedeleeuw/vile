@@ -23,6 +23,12 @@ priv layer OtherHome(home: str): std.sys.Env needs { std.sys.Env } {
     ..
 }
 
+/// This computer with a short name.
+priv layer ShortName: std.sys.Env needs { std.sys.Env } {
+    fn hostname() -> str fails { std.sys.IoError } { "pi" }
+    ..
+}
+
 /// This computer without a working `ps`.
 priv layer NoPs: std.sys.Process needs { std.sys.Process } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
@@ -32,22 +38,37 @@ priv layer NoPs: std.sys.Process needs { std.sys.Process } {
     ..
 }
 
+/// This computer, but nothing can be removed.
+priv layer Stuck: std.sys.Fs needs { std.sys.Fs } {
+    fn remove_tree(path: str) fails { std.sys.IoError } { fail std.sys.IoError { kind: .NotPermitted, path: path.clone() } }
+    ..
+}
+
+/// This computer, but what goes to standard error lands in `said`.
+priv layer Overheard(said: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn eprintln(s: str) { std.sync.Shared.with_mutex(said) { mut all => all.push(s.clone()) } }
+    ..
+}
+
 priv fn host_shell(script: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let _ = std.sys.Process.run(std.sys.Command {
         program: "/bin/sh", args: ["-c", script.clone()], cwd: "/", stdout: .Null, stderr: .Null, timeout_ns: 0
     })?
 }
 
-priv fn drop_keychain(path: str) needs { std.sys.Process } {
-    if std.os.target() is .MacOs { let _: Option<()> = try host_shell("security delete-keychain '$path'") }
+priv fn drop_keychain(path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    if std.os.target() is .MacOs { host_shell("security delete-keychain '$path'")? }
 }
 
-priv fn alive(pid: str) -> bool needs { std.sys.Process } {
-    let run: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command {
+priv fn alive(pid: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let found = std.sys.Process.run(std.sys.Command {
         program: "/bin/ps", args: ["-o", "stat=", "-p", pid.clone()], cwd: "/", env: .Some(["PATH=/usr/bin:/bin"])
         stdout: .Capture, stderr: .Null, timeout_ns: 0
-    })
-    run is .Some(found) && !found.stdout.trim().is_empty() && !found.stdout.trim().starts_with("Z")
+    }) catch {
+        std.sys.Nonzero { .. } => return false
+        problem => fail problem
+    }
+    !found.stdout.trim().is_empty() && !found.stdout.trim().starts_with("Z")
 }
 
 test "a real program is recorded without its key, its folders or your environment" {
@@ -74,12 +95,20 @@ test "a crash gives its status and its last words, without the key" {
     }
 }
 
+test "what is too short to look for is named" {
+    provide { std.sys.Host } {
+        let given: Vec<Variable> = [Variable { name: "TINY_KEY", value: "12" }, Variable { name: "LONG_KEY", value: PLANTED }]
+        let named = provide { ShortName } { too_short(given)? }
+        assert named.contains("TINY_KEY") && !named.contains("LONG_KEY") && named.contains("the name of this computer")
+    }
+}
+
 test "an agent that hangs is given up on and stopped" {
     provide { std.sys.Host } {
         let quiet = Agent { silence_ns: 400_000_000, ..shell(r#"echo "$$" >&2; exec sleep 600"#) }
         let given_up = try record(quiet, hello_ask())
         assert given_up is .Err(.Silent { .. })
-        if given_up is .Err(.Silent { stderr, .. }) { assert !alive(stderr[0]) }
+        if given_up is .Err(.Silent { stderr, .. }) { assert !alive(stderr[0])? }
         let deaf = Agent { program: "sh", args: ["-c", "exec sleep 600"], silence_ns: 400_000_000 }
         let long = vile.Ask { prompt: std.text.join(["a long question " for _ in 0..20_000], "") }
         assert (try record(deaf, long)) is .Err(.Silent { .. })
@@ -106,11 +135,11 @@ test "programs left running are named and stopped" {
         let quick = Agent { leave_ns: 300_000_000, ..shell(r#"sleep 600 & text $!; bye; read d"#) }
         let run = record(quick, hello_ask())?
         assert run.goodbye.on_its_own && run.goodbye.left_behind == ["sleep"]
-        assert !alive(run.turn.text)
+        assert !alive(run.turn.text)?
         let stubborn = Agent { leave_ns: 300_000_000, ..shell(r#"text $$; bye; while :; do sleep 1; done"#) }
         let stayed = record(stubborn, hello_ask())?
         assert !stayed.goodbye.on_its_own && stayed.goodbye.status == .Some(-9)
-        assert !alive(stayed.turn.text)
+        assert !alive(stayed.turn.text)?
         if std.os.target() is .Linux {
             let away = Agent { leave_ns: 300_000_000, ..shell(r#"setsid sleep 600 & sleep 0.2; text away; bye; read d"#) }
             let found = record(away, hello_ask())?
@@ -128,10 +157,24 @@ test "a failed look at running programs is an error, not a clean goodbye" {
     }
 }
 
+test "the program's folder is gone afterwards, or vile says that it is not" {
+    provide { std.sys.Host } {
+        let locks = shell(r#"mkdir a && echo b > a/b && chmod 500 a; text "$PWD"; bye; read d"#)
+        assert !std.sys.Fs.exists(record(locks, hello_ask())?.turn.text)?
+        let said: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+        defer std.sync.Shared.release_mutex(move said)
+        let left = provide { Stuck, Overheard(said) } { record(shell(r#"text "$PWD"; bye; read d"#), hello_ask())? }.turn.text
+        assert std.sys.Fs.exists(left)?
+        std.sys.Fs.remove_tree(std.path.parent(left)?)?
+        let told = std.sync.Shared.with_mutex(said) { mut all => std.text.join(all, " ") }
+        assert told.contains("could not remove the program's folder: ${std.path.parent(left)?}")
+    }
+}
+
 test "the sandbox stops writes outside its folder and hides your keys" {
     provide { std.sys.Host } {
         let kept = std.test.TempDir.new_in("/var/tmp", "vile-test-")?
-        defer kept.close_quiet()
+        defer std.test.TempDir.close(move kept)?
         let home = kept.path()
         let ssh = std.path.join(home, ".ssh")
         std.sys.Fs.make_dir_all(ssh)?
@@ -176,7 +219,7 @@ text "$(echo "$all" | tr '\n' ',')"; bye; read d"#
             std.sys.Fs.make_dir_all(std.path.join(home, "Library/Keychains"))?
             host_shell("security create-keychain -p x '$keychain' && security add-generic-password -A -s planted -a me -w private '$keychain'")?
         }
-        defer drop_keychain(keychain)
+        defer drop_keychain(keychain)?
         provide { OtherHome(home) } {
             let free = record(watched, hello_ask())?.turn.text
             assert free.starts_with("inside yes,outside yes,ssh yes,netrc yes,plain yes,own yes,auth yes,host yes,list yes,environment yes,")
@@ -187,6 +230,9 @@ text "$(echo "$all" | tr '\n' ',')"; bye; read d"#
             assert caged == "inside yes,outside no,ssh no,netrc no,plain yes,own yes,auth no,host no,list no,environment no,apps no,clipboard no,keychain no,"
             assert !std.sys.Fs.exists(std.path.join(home, "b"))?
             assert (try record(Agent { sandbox: true, home: .Mine, ..watched.clone() }, hello_ask())) is .Err(.Io { .. })
+        }
+        provide { OtherHome("") } {
+            assert (try record(Agent { sandbox: true, ..watched.clone() }, hello_ask())) is .Err(.Io { path: "HOME", .. })
         }
     }
 }

@@ -22,5 +22,6 @@ python3 examples/python/smoke_app.py target/vile
 - No comments in source, except `///` on public items.
 - Only smoke tests that run the public interface, a real program or the built command. File names end in `_smoke_tests.blood`.
 - A key must never reach a file, an error message or the list of running programs. A fix for a leak comes with a planted key.
+- Nothing fails quietly. What cannot be done is an error, or, while cleaning up, a line on standard error.
 - No recording goes in without reading every line of it.
 - `README.md` claims nothing that a test or a real run has not shown.

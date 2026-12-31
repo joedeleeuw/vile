@@ -130,7 +130,8 @@ a `vile.Wire` layer around it, as [the command does](cli/src/live/program.blood)
 A recording is cleaned before it is written, never after. Nothing is written if a key is still there after cleaning.
 vile takes out:
 
-- the value of every `--secret-env` variable, and of every variable of yours with a name such as `..._KEY`, `..._TOKEN` or `..._PASSWORD`,
+- the value of every `--secret-env` variable, and of every variable of yours with a name such as `..._KEY`, `..._TOKEN` or `..._PASSWORD`
+  (under 6 bytes is too short to look for, and then vile names the variable),
 - anything that looks like a well-known key, such as `sk-...`, `ghp_...`, `AKIA...`, a JWT or a private key block,
 - fields with names such as `password` or `authorization`.
 

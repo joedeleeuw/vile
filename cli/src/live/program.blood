@@ -45,15 +45,41 @@ priv linear struct Process {
     longest_silence_ns: u64
 }
 
-priv fn exit_number(exit: std.sys.Exit) -> i32 {
+priv fn exit_number(exit: std.sys.Exit) -> i32 fails { vile.Error } {
     match exit {
         .Code { code } => code.to_i32()
         .Signal { number } => -(number.to_i32())
-        .Unknown => -1
+        .Unknown => fail .Io { doing: "wait for the program", path: "waitpid", reason: "the system did not say how it ended" }
     }
 }
 
-priv fn start(agent: Agent) -> Process needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { vile.Error } {
+priv fn complain(problem: vile.Error) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("vile: ${problem.explain()}") }
+
+priv fn unlock(folder: str) needs { std.sys.Process } fails { vile.Error } {
+    let doing = "remove the program's folder"
+    let _ = std.sys.Process.run(std.sys.Command {
+        program: "/bin/chmod", args: ["-R", "u+rwX", folder.clone()], cwd: "/", stdout: .Null, stderr: .Null, timeout_ns: 0
+    }) catch {
+        std.sys.IoError { path, kind } => fail .Io { doing, path, reason: "$kind" }
+        std.sys.Nonzero { .. } => fail .Io { doing, path: folder.clone(), reason: "it could not be unlocked" }
+    }
+}
+
+priv fn throw_away(move folder: std.test.TempDir) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let path = folder.path()
+    let removed = try std.test.TempDir.close(move folder)
+    if removed is .Err(problem) {
+        if !(problem.kind is .Denied) { return complain(io_failure("remove the program's folder", problem)) }
+        if (try unlock(path)) is .Err(stuck) { return complain(stuck) }
+        if (try std.sys.Fs.remove_tree(path)) is .Err(stuck) { complain(io_failure("remove the program's folder", stuck)) }
+    }
+}
+
+priv fn stop_watching(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
+    if (try std.sys.Signals.close(move watcher)) is .Err(problem) { complain(io_failure("stop watching for Ctrl-C", problem)) }
+}
+
+priv fn start(agent: Agent) -> Process needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { vile.Error } {
     if agent.sandbox && agent.home is .Mine {
         fail .Io { doing: "start the program in a sandbox", path: agent.program.clone(), reason: "a sandboxed program cannot use your home folder. Leave out one of the two" }
     }
@@ -64,21 +90,21 @@ priv fn start(agent: Agent) -> Process needs { std.sys.Env, std.sys.Fs, std.sys.
     let (made, command) = match ready {
         .Ok(pair) => pair
         .Err(problem) => {
-            folder.close_quiet()
+            throw_away(move folder)
             fail problem
         }
     }
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup]) catch {
         problem => {
-            folder.close_quiet()
+            throw_away(move folder)
             fail io_failure("watch for Ctrl-C", problem)
         }
     }
     let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(command, options) catch {
         problem => {
-            let _ = (try std.sys.Signals.close(move watcher)).is_ok()
-            folder.close_quiet()
+            stop_watching(move watcher)
+            throw_away(move folder)
             fail io_failure("start ${agent.program}", problem)
         }
     }
@@ -94,15 +120,16 @@ priv fn start(agent: Agent) -> Process needs { std.sys.Env, std.sys.Fs, std.sys.
 
 priv fn prepare(agent: Agent, root: str) -> (Box, std.sys.Command) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vile.Error } {
     let made = make_box(root)?
-    let path = if agent.program.contains("/") {
-        real(agent.program)
+    let path: Option<str> = if agent.program.contains("/") {
+        let there = real(agent.program) catch { problem => fail io_failure("start the program", problem) }
+        if there is .Some((path, _)) { .Some(path.clone()) } else { .None }
     } else {
         std.sys.which(agent.program, .AllowScripts)
     }
     let .Some(found) = path else { fail .Io { doing: "start the program", path: agent.program.clone(), reason: "it was not found" } }
     let (program, args) = if agent.sandbox { sandboxed(found, agent.args, root)? } else { (found, agent.args.clone()) }
     (made.clone(), std.sys.Command {
-        program, args, cwd: made.work.clone(), env: .Some(variables(agent, made))
+        program, args, cwd: made.work.clone(), env: .Some(variables(agent, made)?)
         stdout: .Capture, stderr: .Capture, timeout_ns: 0
     })
 }
@@ -214,7 +241,7 @@ priv fn wait_for_exit(mut at: Process) needs { std.sys.Clock } fails { vile.Erro
     while at.status.is_none() {
         let _ = read_output(mut at, 0)?
         let left = at.child.wait_within(SLICE_NS) catch { problem => fail io_failure("wait for the program", problem) }
-        if left is .Some(exit) { at.status = .Some(exit_number(exit)) }
+        if left is .Some(exit) { at.status = .Some(exit_number(exit)?) }
         if std.sys.Clock.now() - asked >= at.leave_ns { break }
     }
     while read_output(mut at, 0)? { }
@@ -234,10 +261,14 @@ priv fn still_running(at: Process) -> Vec<Seen> needs { std.sys.Process } fails 
     let mark = "VILE_RUN_ID=${at.made.run_id}"
     for line in listed.stdout.lines() {
         let words: Vec<str> = [word.clone() for word in line.split(" ") if !word.is_empty()]
-        if words.len() < 4 || words[2].starts_with("Z") || words[0] == "${at.pid}" { continue }
+        if words.is_empty() { continue }
+        let pid = std.num.parse_u64(words[0]) catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail .Io { doing: "list running programs", path: "/bin/ps", reason: "it wrote a line without a number" }
+        }
+        if words.len() < 3 { fail .Io { doing: "list running programs", path: "/bin/ps", reason: "it did not say enough about program $pid" } }
+        if words[2].starts_with("Z") || pid == at.pid.to_u64() { continue }
         if words[1] != "${at.pid}" && !words.contains(mark) { continue }
-        let pid = std.num.parse_u64(words[0]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
-        out.push(Seen { pid, command: words[3].clone() })
+        out.push(Seen { pid, command: if words.len() > 3 { words[3].clone() } else { "a program without a name" } })
     }
     out
 }
@@ -263,6 +294,7 @@ priv fn say_goodbye(mut at: Process) -> Goodbye needs { std.sys.Clock, std.sys.P
     if !on_its_own {
         kill(at.pid.to_u64())?
         wait_for_exit(mut at)?
+        if at.status.is_none() { fail .Io { doing: "stop the program", path: "${at.pid}", reason: "it is still there after kill -9" } }
     }
     let goodbye = Goodbye { on_its_own, status: at.status, left_behind: [vile.redact(one.command, at.secrets.view_of())? for one in left], longest_silence_ns: at.longest_silence_ns }
     at.goodbye = .Some(goodbye.clone())
@@ -273,25 +305,26 @@ priv fn sweep(at: Process) needs { std.sys.Process } fails { vile.Error } {
     if at.goodbye.is_none() { for one in still_running(at)? { kill(one.pid)? } }
 }
 
-priv fn put_away(move at: Process) needs { std.sys.Fs, std.sys.Process, std.sys.Signals } {
-    let _ = (try sweep(at)).is_ok()
+priv fn put_away(move at: Process) needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    if (try sweep(at)) is .Err(problem) { complain(problem) }
     let Process { folder, child, watcher, .. } = move at
     child.abort()
-    folder.close_quiet()
-    let _ = (try std.sys.Signals.close(move watcher)).is_ok()
+    throw_away(move folder)
+    stop_watching(move watcher)
 }
 
-priv fn open(agent: Agent) -> std.sync.Shared<std.sync.Mutex<Process>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { vile.Error } {
+priv fn open(agent: Agent) -> std.sync.Shared<std.sync.Mutex<Process>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { vile.Error } {
     std.sync.Shared.new_mutex(start(agent)?)
 }
 
-priv fn let_go(move state: std.sync.Shared<std.sync.Mutex<Process>>) needs { std.sys.Fs, std.sys.Process, std.sys.Signals } {
+priv fn let_go(move state: std.sync.Shared<std.sync.Mutex<Process>>) needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
     std.sync.Shared.release_mutex_with(move state) { move at => put_away(move at) }
 }
 
 /// Starts a program and talks to it. Provides `vile.Wire`, so `vile.ask` and your own client can use it.
 /// Stops the program at the end, also when a call fails or someone presses Ctrl-C.
-pub layer Program(agent: Agent): vile.Wire, Running needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { vile.Error } {
+/// If something cannot be cleaned up then, it says what on standard error.
+pub layer Program(agent: Agent): vile.Wire, Running needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { vile.Error } {
     let state: std.sync.Shared<std.sync.Mutex<Process>> = open(agent)?
     defer let_go(move state)
     fn send(line: str) fails { vile.Error } {
@@ -317,7 +350,7 @@ pub struct Run {
 }
 
 /// Starts the program, asks once, stops it, and returns the turn with a clean recording.
-pub fn record(agent: Agent, ask: vile.Ask) -> Run needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { vile.Error } {
+pub fn record(agent: Agent, ask: vile.Ask) -> Run needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { vile.Error } {
     let secrets = agent.all_secrets()
     provide { Program(agent) } {
         let work = Running.folder()
@@ -327,11 +360,14 @@ pub fn record(agent: Agent, ask: vile.Ask) -> Run needs { std.sys.Clock, std.sys
     }
 }
 
+priv fn host_name() -> str needs { std.sys.Env } fails { vile.Error } {
+    std.sys.Env.hostname() catch { problem => fail io_failure("read the name of this computer", problem) }
+}
+
 /// Names of this computer that do not belong in a recording: your home folder and the host name.
 pub fn places_around() -> Vec<vile.Place> needs { std.sys.Env } fails { vile.Error } {
-    let out: Vec<vile.Place> = []
-    if std.sys.Env.var("HOME") is .Some(home) { out.push(vile.Place { path: home, label: "<HOME>" }) }
-    let host = std.sys.Env.hostname() catch { problem => fail io_failure("read the name of this computer", problem) }
+    let out: Vec<vile.Place> = [vile.Place { path: home_folder()?, label: "<HOME>" }]
+    let host = host_name()?
     let short = if (try host.find(".")) is .Ok(dot) { host.split(".")[0].clone() } else { host.clone() }
     for name in [host, "$short.local", short] {
         if name.len() >= vile.MIN_SECRET_BYTES && !name.starts_with("localhost") { out.push(vile.Place { path: name.clone(), label: "<HOST>" }) }
@@ -340,7 +376,7 @@ pub fn places_around() -> Vec<vile.Place> needs { std.sys.Env } fails { vile.Err
 }
 
 priv fn own_places(work: str) -> Vec<vile.Place> needs { std.sys.Env } fails { vile.Error } {
-    let root = std.path.parent(work) catch { NotFound => work.clone() }
+    let root = std.path.parent(work) catch { NotFound => fail .Io { doing: "clean the recording", path: work.clone(), reason: "it has no parent folder" } }
     let out: Vec<vile.Place> = [vile.Place { path: std.path.join(root, "home"), label: "<HOME>" }, vile.Place { path: root, label: "<BOX>" }]
     out.append_move(places_around()?)
     out

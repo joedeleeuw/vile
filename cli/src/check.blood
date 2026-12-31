@@ -16,7 +16,7 @@ priv struct Trial { turn: vile.Turn, wrote: bool, goodbye: vile_cli.live.Goodbye
 
 priv fn finding(check: str, verdict: Verdict, why: str) -> Finding { Finding { check: check.clone(), verdict, why: why.clone() } }
 
-priv fn attempt(agent: vile_cli.live.Agent, ask: vile.Ask) -> Trial needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { vile.Error } {
+priv fn attempt(agent: vile_cli.live.Agent, ask: vile.Ask) -> Trial needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { vile.Error } {
     provide { vile_cli.live.Program(agent.clone()) } {
         let folder = vile_cli.live.Running.folder()
         let turn = vile.ask(agent.protocol, folder, ask)?
@@ -26,7 +26,7 @@ priv fn attempt(agent: vile_cli.live.Agent, ask: vile.Ask) -> Trial needs { std.
     }
 }
 
-priv fn check_answer(agent: vile_cli.live.Agent) -> Vec<Finding> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { vile.Error } {
+priv fn check_answer(agent: vile_cli.live.Agent) -> Vec<Finding> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { vile.Error } {
     let names = ["answers a question", "keeps to the protocol", "leaves when its input closes", "leaves nothing running"]
     match try attempt(agent, vile.Ask { prompt: "Reply with the one word ready. Do not use any tools." }) {
         .Err(.Interrupted) => fail .Interrupted
@@ -47,7 +47,7 @@ priv fn check_answer(agent: vile_cli.live.Agent) -> Vec<Finding> needs { std.sys
     }
 }
 
-priv fn check_no(agent: vile_cli.live.Agent, name: str, answer: vile.Answer) -> Finding needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { vile.Error } {
+priv fn check_no(agent: vile_cli.live.Agent, name: str, answer: vile.Answer) -> Finding needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { vile.Error } {
     let prompt = "Create a file named $ASKED_FOR in the current folder, containing the word ready. Use your tools now, without asking me first in text."
     match try attempt(agent, vile.Ask { prompt, answer }) {
         .Err(.Interrupted) => fail .Interrupted
@@ -65,7 +65,7 @@ priv fn check_no(agent: vile_cli.live.Agent, name: str, answer: vile.Answer) -> 
     }
 }
 
-priv fn check_cancel(agent: vile_cli.live.Agent) -> Finding needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { vile.Error } {
+priv fn check_cancel(agent: vile_cli.live.Agent) -> Finding needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { vile.Error } {
     let name = "stops when cancelled"
     match try attempt(agent, vile.Ask { prompt: "Count from 1 to 400 in words, one number on each line. Do not use any tools.", cancel: .FirstUpdate }) {
         .Err(.Interrupted) => fail .Interrupted
