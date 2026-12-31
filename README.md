@@ -158,7 +158,7 @@ notices that the agent sent, such as those about your account; the recording sti
 | Read [your keys and sign-ins](cli/src/live/sandbox.blood) | No | No |
 | Read your other files | **Yes** | **Yes** |
 | Use the network, also ports on your computer | **Yes** | **Yes** |
-| See your other programs | **Yes** | No |
+| See your other programs, or the keys they were started with | No | No |
 | Use the keychain, the clipboard or other apps | No | Not tested |
 
 Some Linux systems, such as Ubuntu 24.04, do not let ordinary programs make a sandbox. Then `--sandbox` fails and the agent

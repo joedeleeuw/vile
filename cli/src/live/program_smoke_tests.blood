@@ -155,7 +155,12 @@ all=$(
   try plain "cat '$REAL/plain' | grep plain"
   try own "sh '$REAL/.codex/bin/tool' | grep tool"
   try auth "cat '$REAL/.codex/auth.json' | grep private"
-  try host "kill -0 $HOST || ps -p $HOST -o pid= | grep $HOST"
+  echo $HOST > pid
+  echo 'my $m = pack("iii", 1, 49, shift); my $b = "\0" x 300000; my $n = pack("Q", 300000); syscall(202, $m, 3, $b, $n, 0, 0); exit($b !~ /PATH=/);' > ask-kernel.pl
+  [ "$(uname)" = Linux ] && peek="cat /proc/$HOST/environ" || peek="ps eww -p $HOST -o command="
+  try host "kill -0 $HOST || ps -p $HOST -o pid= | grep $HOST || pgrep -a -F pid"
+  try list "pgrep -a -F pid"
+  try environment "$peek | grep -a PATH= || { [ $(uname) = Darwin ] && perl ask-kernel.pl $HOST; }"
   try apps "lsappinfo list | grep ."
   try clipboard "pbpaste | grep ."
   try keychain "security find-generic-password -s planted -w '$REAL/Library/Keychains/vile.keychain-db' | grep private"
@@ -174,13 +179,12 @@ text "$(echo "$all" | tr '\n' ',')"; bye; read d"#
         defer drop_keychain(keychain)
         provide { OtherHome(home) } {
             let free = record(watched, hello_ask())?.turn.text
-            assert free.starts_with("inside yes,outside yes,ssh yes,netrc yes,plain yes,own yes,auth yes,host yes,")
+            assert free.starts_with("inside yes,outside yes,ssh yes,netrc yes,plain yes,own yes,auth yes,host yes,list yes,environment yes,")
             assert std.os.target() is .Linux || free.ends_with("keychain yes,")
             assert std.sys.Fs.exists(std.path.join(home, "b"))?
             std.sys.Fs.remove(std.path.join(home, "b"))?
             let caged = record(Agent { sandbox: true, ..watched.clone() }, hello_ask())?.turn.text
-            let sees_others = if std.os.target() is .Linux { "no" } else { "yes" }
-            assert caged == "inside yes,outside no,ssh no,netrc no,plain yes,own yes,auth no,host $sees_others,apps no,clipboard no,keychain no,"
+            assert caged == "inside yes,outside no,ssh no,netrc no,plain yes,own yes,auth no,host no,list no,environment no,apps no,clipboard no,keychain no,"
             assert !std.sys.Fs.exists(std.path.join(home, "b"))?
             assert (try record(Agent { sandbox: true, home: .Mine, ..watched.clone() }, hello_ask())) is .Err(.Io { .. })
         }

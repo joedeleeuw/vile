@@ -47,8 +47,9 @@ priv fn seatbelt(root: str, program: str) -> str needs { std.sys.Env, std.sys.Fs
     let services = ["(global-name ${quoted(MAC_SERVICES[i])})" for i in 0..MAC_SERVICES.len]
     let rules: Vec<str> = [
         "(version 1)", "(deny default)"
-        "(allow process-fork)", "(allow process-exec*)", "(allow process-info* (target same-sandbox))"
-        "(allow signal (target same-sandbox))", "(allow sysctl-read)", "(allow user-preference-read)"
+        "(allow process-fork)", "(allow process-exec*)", "(allow signal (target same-sandbox))"
+        "(deny process-info*)", "(allow process-info* (target same-sandbox))"
+        "(allow sysctl-read)", "(deny sysctl-read (sysctl-name-prefix \"kern.proc\"))", "(allow user-preference-read)"
         "(allow ipc-posix-shm*)", "(allow ipc-posix-sem*)", "(allow pseudo-tty)", "(allow file-ioctl)"
         "(allow mach-lookup ${std.text.join(services, " ")})"
         r#"(allow network-outbound (remote ip) (literal "/private/var/run/mDNSResponder"))"#
