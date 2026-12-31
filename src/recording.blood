@@ -41,12 +41,7 @@ priv fn check_format(text: str) fails { Error } {
 }
 
 /// The text to save. The same recording always gives the same text.
-pub fn Recording.to_text(recording: Recording) -> str { pretty(std.json.encode(recording)) }
-
-priv fn pretty(json: str) -> str {
-    let text = std.json.format_pretty(json) catch { std.json.Bad { .. } => json }
-    "$text\n"
-}
+pub fn Recording.to_text(recording: Recording) -> str { "${std.json.encode_pretty(recording)}\n" }
 
 /// Takes out secrets and real folder names. Fails, and must not be saved, if a secret is still there.
 pub fn Recording.clean(mut recording: Recording, secrets: [Secret], places: [Place]) fails { Error } {
@@ -90,9 +85,6 @@ pub fn Player.hear(mut player: Player, line: str) -> Vec<str> fails { Error } {
     if !folder.is_empty() { player.cwd = folder }
     let end = player.at
     while end < player.steps.len() && player.steps[end].from is .App { end += 1 }
-    if end == player.at {
-        fail .Mismatch { step: player.at, path: "$", recorded: "nothing more from the app", got: line.clone() }
-    }
     let first: Option<Difference> = .None
     for i in player.at..end {
         let recorded = parse_json(player.steps[i].line) ?? .Str { value: player.steps[i].line.clone() }
@@ -107,7 +99,9 @@ pub fn Player.hear(mut player: Player, line: str) -> Vec<str> fails { Error } {
         }
         if first.is_none() { first = difference }
     }
-    let .Some(Difference { path, recorded, got: said }) = first else { return [] }
+    let .Some(Difference { path, recorded, got: said }) = first else {
+        fail .Mismatch { step: player.at, path: "$", recorded: "nothing more from the app", got: line.clone() }
+    }
     fail .Mismatch { step: player.at, path, recorded, got: said }
 }
 

@@ -155,8 +155,9 @@ priv fn finish(mut talk: Talk, move stop: Stop) -> Vec<str> {
 
 priv fn end_turn(mut talk: Talk, reason: str) -> Vec<str> {
     if reason.is_empty() {
-        if !(talk.protocol is .AcpV2) { talk.problems.push("line ${talk.heard}: the turn ended without a stop reason") }
-        return finish(mut talk, .Done)
+        if talk.protocol is .AcpV2 { return finish(mut talk, .Done) }
+        talk.problems.push("line ${talk.heard}: the turn ended without a stop reason")
+        return finish(mut talk, .Other { reason: NO_REASON })
     }
     finish(mut talk, stop_of(reason))
 }
@@ -320,7 +321,10 @@ priv fn blocks_text(content: std.json.Value) -> str {
 }
 
 priv fn hear_acp_update(mut talk: Talk, params: std.json.Value) -> Vec<str> {
-    if text_at(params, "sessionId") != talk.session { return [] }
+    if text_at(params, "sessionId") != talk.session {
+        if talk.stage is .Talking { talk.problems.push("line ${talk.heard}: an update for a session the app did not open") }
+        return []
+    }
     let update = field(params, "update")
     let kind = text_at(update, "sessionUpdate")
     let message = text_at(update, "messageId")
@@ -387,7 +391,7 @@ priv fn hear_codex_notice(mut talk: Talk, method: str, params: std.json.Value) -
         let turn = field(params, "turn")
         let error = field(turn, "error")
         if text_at(turn, "status") == "failed" {
-            return finish(mut talk, .Failed { trouble: codex_trouble(field(error, "codexErrorInfo")), message: text_at(error, "message") })
+            return finish(mut talk, .Failed { trouble: codex_trouble(field(error, "codexErrorInfo")), message: first_filled([text_at(error, "message"), NO_REASON]) })
         }
         return end_turn(mut talk, text_at(turn, "status"))
     } else {
@@ -413,7 +417,7 @@ priv fn hear(mut talk: Talk, line: str) -> Vec<str> fails { Error } {
         .Result { id, result } => hear_result(mut talk, id, result)?
         .Failure { id, code, message: text, .. } => {
             if !answered(mut talk, id) || id != "${talk.waiting}" { return [] }
-            finish(mut talk, .Failed { trouble: trouble_of(code), message: text })
+            finish(mut talk, .Failed { trouble: trouble_of(code), message: first_filled([text, NO_REASON]) })
         }
     }
 }

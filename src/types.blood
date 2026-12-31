@@ -14,7 +14,9 @@ pub enum Protocol {
 /// What to say when the agent asks for permission.
 @derive(Copy, Eq, Hash, Show, std.Json)
 pub enum Answer {
+    /// Pick the agent's option for yes. If it has none, the reply is `Cancelled`.
     Allow
+    /// Pick the agent's option for no. If it has none, the reply is `Cancelled` and the turn is cancelled too.
     Reject
     Cancel
     /// Pick an option the agent never offered. A careful agent treats this as a no.

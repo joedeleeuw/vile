@@ -94,7 +94,7 @@ test "messages copied from the published ACP version 1 schema" {
     assert talk.tools[0].input == r#"{"path":"a.txt"}"#
     assert talk.said.is_empty()
     assert talk.stop == .Other { reason: "max_tokens" }
-    assert talk.problems.is_empty()
+    assert talk.problems == ["line 4: an update for a session the app did not open"]
 }
 
 test "messages copied from the draft ACP version 2 schema" {
@@ -142,6 +142,14 @@ test "broken protocol is named" {
     for (i, part) in [(0u64, "second reply"), (1, "never sent"), (2, "batch"), (3, "jsonrpc"), (4, "not both")] {
         assert talk.problems[i].contains(part)
     }
+}
+
+test "an agent that gives no reason is not taken for one that is done" {
+    let (one, two) = (r#"{"jsonrpc":"2.0","id":1,"result":{}}"#, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#)
+    let ended = hear_all(.AcpV1, [one.clone(), two.clone(), r#"{"jsonrpc":"2.0","id":3,"result":{}}"#])?
+    assert ended.stop == .Other { reason: "it gave no reason" } && ended.problems.len() == 1
+    let failed = hear_all(.AcpV1, [one.clone(), two.clone(), r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32603}}"#])?
+    assert failed.stop == .Failed { trouble: .Other, message: "it gave no reason" }
 }
 
 test "lines come out whole wherever the bytes are cut" {

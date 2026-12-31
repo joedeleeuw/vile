@@ -2,6 +2,7 @@ namespace vile
 
 /// The two-way pipe to an agent. Write a layer for it to talk to a real program.
 pub service Wire {
+    /// Hands the agent a line. If the agent has already left, `receive` is what says so, after its last words.
     fn send(line: str) fails { Error }
     /// Waits for the agent. Returns `Silent` when it gives up, so callers need no clock.
     fn receive() -> Heard fails { Error }
@@ -88,7 +89,6 @@ pub service Progress {
 priv struct Queue<T> { source: T, lines: Vec<str> }
 
 priv fn next_line<T>(mut queue: Queue<T>, ended: Heard) -> Heard {
-    if queue.lines.is_empty() { return ended.clone() }
     let line = std.Vec.remove(mut queue.lines, 0) catch { NotFound => return ended.clone() }
     .Line { text: line }
 }

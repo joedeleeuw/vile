@@ -329,12 +329,14 @@ priv fn answer_text(provider: vile.Provider, answer: vile.ModelAnswer, json: boo
     let out: Vec<str> = []
     if !turn.text.is_empty() { out.push(turn.text.clone()) }
     for tool in turn.tools { out.push("  tool: ${tool.name} ${tool.input}") }
-    if turn.usage is .Some(usage) { out.push("  used: ${usage.input} tokens in, ${usage.output} out") }
-    if turn.error is .Some(message) { out.push("  failed: $message") } else if turn.stop.is_empty() {
+    if turn.usage != (vile.Usage {}) { out.push("  used: ${tokens(turn.usage.input)} tokens in, ${tokens(turn.usage.output)} out") }
+    if turn.error is .Some(message) { out.push("  failed: $message") } else if turn.cut_off || turn.stop.is_empty() {
         out.push("  failed: the answer was cut off")
     } else { out.push("  ended: ${turn.stop}") }
     "${std.text.join(out, "\n")}\n"
 }
+
+priv fn tokens(count: Option<u64>) -> str { match count { .Some(number) => "$number", .None => "an unknown number of" } }
 
 priv fn model(options: Model) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { vile.Error } {
     let secrets = vile_cli.live.secrets_around()

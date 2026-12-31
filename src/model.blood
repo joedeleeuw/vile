@@ -30,10 +30,11 @@ pub struct ModelToolCall {
     pub input: str
 }
 
+/// How many tokens a call used. A number is missing when the server did not give it.
 @derive(Copy, Eq, Show, std.Json)
 pub struct Usage {
-    pub input: u64
-    pub output: u64
+    pub input: Option<u64> = .None
+    pub output: Option<u64> = .None
 }
 
 /// A model's streamed answer, put back together.
@@ -42,7 +43,7 @@ pub struct ModelTurn {
     pub text: str
     pub thought: str
     pub tools: Vec<ModelToolCall>
-    pub usage: Option<Usage>
+    pub usage: Usage
     /// Why the model stopped, in the provider's own word. Empty when it never said.
     pub stop: str
     pub error: Option<str>
@@ -52,7 +53,7 @@ pub struct ModelTurn {
 
 priv struct Building { key: str, call: ModelToolCall }
 
-priv struct Reading { turn: ModelTurn, tools: Vec<Building>, input: Option<u64>, output: Option<u64> }
+priv struct Reading { turn: ModelTurn, tools: Vec<Building> }
 
 /// Reads a whole streamed answer.
 pub fn read_model_stream(provider: Provider, stream: [u8]) -> ModelTurn fails { Error } {
@@ -60,15 +61,12 @@ pub fn read_model_stream(provider: Provider, stream: [u8]) -> ModelTurn fails { 
     let events = reader.push(stream)?
     let open = reader.finish()
     let answer = Reading {
-        turn: ModelTurn { text: "", thought: "", tools: [], usage: .None, stop: "", error: .None, cut_off: open.is_some() }
-        tools: [], input: .None, output: .None
+        turn: ModelTurn { text: "", thought: "", tools: [], usage: Usage {}, stop: "", error: .None, cut_off: open.is_some() }
+        tools: []
     }
     for event in events { hear_event(mut answer, provider, event)? }
     let turn = answer.turn
     turn.tools = [built.call.clone() for built in answer.tools]
-    if answer.input.is_some() || answer.output.is_some() {
-        turn.usage = .Some(Usage { input: answer.input ?? 0, output: answer.output ?? 0 })
-    }
     turn
 }
 
@@ -77,7 +75,7 @@ priv fn hear_event(mut answer: Reading, provider: Provider, event: SseEvent) fai
     let .Some(value) = parse_json(event.data) else { fail .Protocol { detail: "a server-sent event does not hold JSON" } }
     let error = field(value, "error")
     if event.event == "error" || text_at(value, "type") == "error" || error is .Object { .. } {
-        answer.turn.error = .Some(first_filled([text_at(error, "message"), text_at(value, "message"), "the model stream failed"]))
+        answer.turn.error = .Some(first_filled([text_at(error, "message"), text_at(value, "message"), NO_REASON]))
         return
     }
     match provider {
@@ -99,8 +97,8 @@ priv fn name_tool(mut answer: Reading, at: u64, id: str, name: str) {
 }
 
 priv fn count(mut answer: Reading, usage: std.json.Value, names: (str, str)) {
-    if number_at(usage, names.0) is .Some(input) { answer.input = .Some(input) }
-    if number_at(usage, names.1) is .Some(output) { answer.output = .Some(output) }
+    if number_at(usage, names.0) is .Some(input) { answer.turn.usage.input = .Some(input) }
+    if number_at(usage, names.1) is .Some(output) { answer.turn.usage.output = .Some(output) }
 }
 
 priv fn hear_openai(mut answer: Reading, kind: str, value: std.json.Value) {
@@ -121,7 +119,7 @@ priv fn hear_openai(mut answer: Reading, kind: str, value: std.json.Value) {
         let response = field(value, "response")
         count(mut answer, field(response, "usage"), ("input_tokens", "output_tokens"))
         answer.turn.stop = first_filled([text_at(field(response, "incomplete_details"), "reason"), text_at(response, "status")])
-        if field(response, "error") is .Object { .. } { answer.turn.error = .Some(text_at(field(response, "error"), "message")) }
+        if field(response, "error") is .Object { .. } { answer.turn.error = .Some(first_filled([text_at(field(response, "error"), "message"), NO_REASON])) }
     }
 }
 
@@ -281,7 +279,7 @@ pub fn ModelRecording.parse(text: str) -> ModelRecording fails { Error } {
 }
 
 /// The text to save. The same recording always gives the same text.
-pub fn ModelRecording.to_text(recording: ModelRecording) -> str { pretty(std.json.encode(recording)) }
+pub fn ModelRecording.to_text(recording: ModelRecording) -> str { "${std.json.encode_pretty(recording)}\n" }
 
 /// Takes out secrets and real folder names. Fails, and must not be saved, if a secret is still there.
 pub fn ModelRecording.clean(mut recording: ModelRecording, secrets: [Secret], places: [Place]) fails { Error } {

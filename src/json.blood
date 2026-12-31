@@ -1,6 +1,7 @@
 namespace vile
 
 priv const MAX_DEPTH: u64 = 128
+priv const NO_REASON: str = "it gave no reason"
 
 priv fn parse_json(text: str) -> Option<std.json.Value> {
     (try std.json.decode_value_bytes(text, MAX_DEPTH)).ok()

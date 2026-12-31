@@ -23,7 +23,7 @@ test "a made-up answer reads back the same for every provider" {
                 ModelToolCall { id: "call-1", name: "weather", input: r#"{"city":"Oslo"}"# }
                 ModelToolCall { id: "call-2", name: "time", input: "{}" }
             ]
-            usage: .Some(Usage { input: 12, output: 7 })
+            usage: Usage { input: .Some(12), output: .Some(7) }
         }
     }
 }
@@ -35,6 +35,7 @@ test "a failed, cut or silent answer never looks like a finished one" {
         let whole = model_stream(provider, [ModelBeat.Say { text: "Hello" }, ModelBeat.Stop { reason: "done" }])
         let half = read_model_stream(provider, whole[0..(whole.find("Hello")? + 5)])?
         assert half.cut_off && half.stop.is_empty()
+        assert half.usage.output != .Some(7) && (provider is .Anthropic || half.usage == Usage {})
         assert (try read_model_stream(provider, "data: {not json}\n\n")) is .Err(.Protocol { .. })
     }
 }
