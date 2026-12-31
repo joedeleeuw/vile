@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: ${{ matrix.os }}, Blood ${{ matrix.blood }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+        blood: [0.0.26, 0.0.28]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          blood: ${{ matrix.blood }}
+      - run: blood check
+      - run: blood lint
+      - run: blood lint --dead
+      - run: blood test
+      - run: blood build vile_cli.main --release -o target/vile
+      - run: sh smoke/cli.sh target/vile
+      - run: python3 examples/python/smoke_app.py target/vile

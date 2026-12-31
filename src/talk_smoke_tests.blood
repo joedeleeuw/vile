@@ -1,0 +1,164 @@
+namespace vile
+
+priv const PROTOCOLS: [Protocol; 3] = [.AcpV1, .AcpV2, .Codex]
+
+priv fn asks_first() -> Vec<Beat> {
+    [
+        Beat.Say { text: "Let me check. " }
+        Beat.AskPermission {
+            title: "touch hello.txt"
+            options: ["allow_once", "reject_once"]
+            allowed: [Beat.Say { text: "made it" }]
+            refused: [Beat.Say { text: "left it" }]
+        }
+        Beat.Say { text: ", bye" }
+    ]
+}
+
+test "every protocol gets the answer it was told to give, and plays on afterwards" {
+    for protocol in PROTOCOLS {
+        for answer in [Answer.Allow, Answer.Reject, Answer.Cancel, Answer.Unoffered, Answer.Error] {
+            let turn = provide { Wire.Fake(FakeAgent.new(protocol, [asks_first()])) } {
+                ask(protocol, "/work", Ask { prompt: "make hello.txt", answer })?
+            }
+            assert turn.stop == .Done
+            assert turn.problems.is_empty()
+            assert turn.text == if answer is .Allow { "Let me check. made it, bye" } else { "Let me check. left it, bye" }
+            assert turn.permissions.len() == 1
+            assert turn.permissions[0].title == "touch hello.txt"
+        }
+    }
+}
+
+test "cancel reaches a silent agent and one that waits for permission" {
+    for protocol in PROTOCOLS {
+        let quiet: Vec<Beat> = [Beat.Say { text: "working" }, Beat.WaitForCancel]
+        for (beats, cancel) in [(quiet, CancelWhen.FirstUpdate), (asks_first(), CancelWhen.Permission)] {
+            let turn = provide { Wire.Fake(FakeAgent.new(protocol, [beats.clone()])) } {
+                ask(protocol, "/work", Ask { prompt: "go", cancel })?
+            }
+            assert turn.cancel_sent
+            assert turn.stop == .Cancelled
+            assert turn.problems.is_empty()
+        }
+    }
+}
+
+test "a tool call is one entry that grows" {
+    for protocol in PROTOCOLS {
+        let started = ToolCall { id: "t1", title: "ls -la", kind: "execute", status: "in_progress", input: "" }
+        let ended = ToolCall { id: "t1", title: "ls -la", kind: "execute", status: "completed", input: "" }
+        let turn = provide { Wire.Fake(FakeAgent.new(protocol, [[Beat.UseTool { call: started }, Beat.UseTool { call: ended.clone() }]])) } {
+            ask(protocol, "/work", Ask { prompt: "list" })?
+        }
+        assert turn.tools == [ended]
+    }
+}
+
+test "a refused app method and a failed turn are reported, not hidden" {
+    for protocol in PROTOCOLS {
+        let script: Vec<Vec<Beat>> = [
+            [Beat.CallApp { method: "fs/read_text_file", params: r#"{"path":"/etc/hosts"}"# }, Beat.Raw { line: "starting up..." }]
+            [Beat.Fail { code: -32000, message: "Authentication required" }]
+        ]
+        let agent = FakeAgent.new(protocol, script)
+        let first = provide { Wire.Fake(agent) } { ask(protocol, "/work", Ask { prompt: "go" })? }
+        assert first.refused == ["fs/read_text_file"]
+        assert first.problems.len() == 2
+        assert first.problems[1].contains("not JSON")
+        let failed = provide { Wire.Fake(FakeAgent.new(protocol, [script[1].clone()])) } { ask(protocol, "/work", Ask { prompt: "go" })? }
+        assert failed.stop is .Failed { message, .. } && message == "Authentication required"
+    }
+}
+
+priv fn hear_all(protocol: Protocol, lines: [str]) -> Talk fails { Error } {
+    let talk = open_talk(protocol, "/work", Ask { prompt: "go" })
+    let _ = hello(mut talk)
+    for i in 0..lines.len {
+        talk.heard += 1
+        let _ = hear(mut talk, lines[i])?
+    }
+    talk
+}
+
+test "messages copied from the published ACP version 1 schema" {
+    let talk = hear_all(.AcpV1, [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#
+        r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#
+        r#"{"jsonrpc":"2.0","id":"ask","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t1","title":"Write a.txt"},"options":[{"optionId":"n","name":"No","kind":"reject_always"}]}}"#
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"not ours"}}}}"#
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Write a.txt","kind":"edit","status":"pending","rawInput":{"path":"a.txt"}}}}"#
+        r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"max_tokens"}}"#
+    ])?
+    assert talk.permissions == [Permission { title: "Write a.txt", reply: .Picked { option: "n" } }]
+    assert talk.tools[0].input == r#"{"path":"a.txt"}"#
+    assert talk.said.is_empty()
+    assert talk.stop == .Other { reason: "max_tokens" }
+    assert talk.problems.is_empty()
+}
+
+test "messages copied from the draft ACP version 2 schema" {
+    let talk = hear_all(.AcpV2, [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"a","version":"1"}}}"#
+        r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle"}}}"#
+        r#"{"jsonrpc":"2.0","id":3,"result":{"messageId":"m0"}}"#
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"running"}}}"#
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"dra"}}}}"#
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message","messageId":"m1","content":[{"type":"text","text":"final"}]}}}"#
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}"#
+    ])?
+    assert talk.stage is .Over
+    assert spoken(talk.said, false) == "final"
+    assert talk.problems.is_empty()
+}
+
+test "messages as codex app-server sends them" {
+    let talk = hear_all(.Codex, [
+        r#"{"id":1,"result":{"userAgent":"codex"}}"#
+        r#"{"id":2,"result":{"thread":{"id":"th1"}}}"#
+        r#"{"id":3,"result":{"turn":{"id":"tu1","items":[],"status":"inProgress"}}}"#
+        r#"{"method":"item/started","params":{"threadId":"th1","turnId":"tu1","startedAtMs":1,"item":{"type":"mcpToolCall","id":"i1","server":"docs","tool":"find","arguments":{"q":"x"},"status":"inProgress"}}}"#
+        r#"{"id":0,"method":"item/fileChange/requestApproval","params":{"threadId":"th1","turnId":"tu1","itemId":"i2","startedAtMs":1,"reason":"write a.txt"}}"#
+        r#"{"method":"item/completed","params":{"threadId":"th1","turnId":"tu1","item":{"type":"agentMessage","id":"i3","text":"all done"}}}"#
+        r#"{"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"tu1","items":[],"status":"failed","error":{"message":"401 Unauthorized","codexErrorInfo":{"responseStreamConnectionFailed":{"httpStatusCode":401}}}}}}"#
+    ])?
+    assert talk.tools[0].title == "docs.find"
+    assert talk.permissions[0] == Permission { title: "write a.txt", reply: .Picked { option: "decline" } }
+    assert spoken(talk.said, false) == "all done"
+    assert talk.stop == .Failed { trouble: .SignIn, message: "401 Unauthorized" }
+}
+
+test "broken protocol is named" {
+    let talk = hear_all(.AcpV1, [
+        r#"{"jsonrpc":"2.0","id":1,"result":{}}"#
+        r#"{"jsonrpc":"2.0","id":1,"result":{}}"#
+        r#"{"jsonrpc":"2.0","id":77,"result":{}}"#
+        r#"[{"jsonrpc":"2.0","id":2,"result":{}}]"#
+        r#"{"id":2,"result":{}}"#
+        r#"{"jsonrpc":"2.0","id":2,"result":{},"error":{"code":1,"message":"x"}}"#
+    ])?
+    assert talk.problems.len() == 5
+    for (i, part) in [(0u64, "second reply"), (1, "never sent"), (2, "batch"), (3, "jsonrpc"), (4, "not both")] {
+        assert talk.problems[i].contains(part)
+    }
+}
+
+test "lines come out whole wherever the bytes are cut" {
+    let text = "{\"a\":\"Café 日本 🚀\u{2028}\"}\r\n\n{\"b\":1}\n12345678901234567890123456789012345678901234567890\nlast"
+    let raw: [u8] = text
+    for size in 1u64..=raw.len {
+        let reader = LineReader.with_limit(40)
+        let got: Vec<Heard> = []
+        let at: u64 = 0
+        while at < raw.len {
+            let end = std.num.min(at + size, raw.len)
+            got.append_move(reader.push(raw[at..end]))
+            at = end
+        }
+        got.append_move(reader.finish())
+        assert got == [Heard.Line { text: "{\"a\":\"Café 日本 🚀\u{2028}\"}" }, Heard.Line { text: r#"{"b":1}"# }, Heard.TooLong, Heard.Line { text: "last" }]
+    }
+    let broken = LineReader.new()
+    assert broken.push(['a', 255u8, 10u8])[0] is .BadUtf8 { .. }
+}

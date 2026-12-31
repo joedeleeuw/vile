@@ -1,0 +1,15 @@
+default_stages: [pre-commit]
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-merge-conflict
+      - id: check-added-large-files
+  - repo: local
+    hooks:
+      - id: blood
+        name: blood check, lint and test
+        entry: bash -c 'export PATH="$HOME/.blood/bin:$PATH" && blood check && blood lint && blood lint --dead && blood test'
+        language: system
+        pass_filenames: false
+        always_run: true

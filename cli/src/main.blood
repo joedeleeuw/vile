@@ -1,0 +1,360 @@
+namespace vile_cli
+
+@derive(Copy, cli.Value)
+priv enum ProtocolName {
+    @cli.Value(name: "acp") AcpV1
+    @cli.Value(name: "acp2") AcpV2
+    Codex
+}
+
+@derive(Copy, cli.Value)
+priv enum HomeName { Fresh, Mine }
+
+@derive(Copy, cli.Value)
+priv enum AnswerName { Allow, Reject, Cancel, Unoffered, Error }
+
+@derive(Copy, cli.Value)
+priv enum CancelName { FirstUpdate, Permission, ToolCall }
+
+@derive(Copy, cli.Value)
+priv enum ProviderName { Openai, Anthropic, Chat }
+
+@derive(cli.Command)
+priv struct Launch {
+    @cli.Command(help: "What the program speaks: acp is version 1, acp2 the draft of version 2", default: "acp")
+    protocol: ProtocolName
+    @cli.Command(help: "fresh is a new empty home folder, mine is yours with your sign-in", default: "fresh")
+    home: HomeName
+    @cli.Command(help: "Stop it from writing outside its folder and from reading your keys")
+    sandbox: bool
+    @cli.Command(value_name: "NAME[=VALUE]", help: "Give the program this variable. Without a value it gets yours")
+    env: Vec<str>
+    @cli.Command(value_name: "NAME", help: "Give the program this variable of yours and keep its value out of everything")
+    secret_env: Vec<str>
+    @cli.Command(value_name: "SECONDS", help: "Give up when the program is quiet for this long", default: "120")
+    quiet: u64
+    @cli.Command(positional: true, trailing_var_arg: true, value_name: "PROGRAM", help: "The agent and its arguments. It starts in a new empty folder, so give full paths")
+    command: Vec<str>
+}
+
+@derive(cli.Command)
+priv struct Record {
+    @cli.Command(positional: true, value_name: "FILE", help: "Where to save the recording")
+    file: str
+    @cli.Command(short: "p", help: "What to ask")
+    prompt: str
+    @cli.Command(help: "What to say when the agent asks for permission", default: "reject")
+    answer: AnswerName
+    @cli.Command(value_name: "WHEN", help: "Cancel the turn at this point")
+    cancel: Option<CancelName>
+    @cli.Command(help: "Save the recording even when the turn failed")
+    allow_failure: bool
+    launch: Launch
+}
+
+@derive(cli.Command)
+priv struct Tap {
+    @cli.Command(positional: true, value_name: "FILE", help: "Where to save the recording")
+    file: str
+    @cli.Command(value_name: "NAME", help: "Keep the value of this variable out of the recording")
+    secret_env: Vec<str>
+    @cli.Command(positional: true, trailing_var_arg: true, value_name: "PROGRAM", help: "The agent and its arguments")
+    command: Vec<str>
+}
+
+@derive(cli.Command)
+priv struct Play {
+    @cli.Command(positional: true, value_name: "FILE", help: "The recording")
+    file: str
+    @cli.Command(value_name: "BYTES", help: "Write the output in pieces of this size, to test your reader", default: "0")
+    chunk: u64
+}
+
+@derive(cli.Command)
+priv struct Replay {
+    @cli.Command(positional: true, value_name: "FILE", help: "The recording")
+    file: str
+    @cli.Command(help: "Print the turn as JSON")
+    json: bool
+}
+
+@derive(cli.Command)
+priv struct Audit {
+    @cli.Command(positional: true, value_name: "FILE", help: "The recordings")
+    files: Vec<str>
+    @cli.Command(value_name: "NAME", help: "Also look for the value of this variable")
+    secret_env: Vec<str>
+}
+
+@derive(cli.Command)
+priv struct Check {
+    @cli.Command(help: "Print the results as JSON")
+    json: bool
+    launch: Launch
+}
+
+@derive(cli.Command)
+priv struct Fake {
+    @cli.Command(help: "What to speak: acp, acp2 or codex", default: "acp")
+    protocol: ProtocolName
+    @cli.Command(value_name: "FILE", help: "A JSON list of turns, each a list of beats. Without it the agent says hello")
+    script: Option<str>
+}
+
+@derive(cli.Command)
+priv struct Model {
+    @cli.Command(positional: true, value_name: "FILE", help: "Where to save the recording")
+    file: str
+    @cli.Command(help: "The format of the answer: openai (Responses), anthropic (Messages) or chat (Chat Completions)")
+    provider: ProviderName
+    @cli.Command(help: "Where to send the request")
+    url: str
+    @cli.Command(value_name: "FILE", help: "The JSON body to send")
+    body: str
+    @cli.Command(value_name: "NAME", help: "The variable that holds your key")
+    secret_env: Option<str>
+    @cli.Command(help: "Save the recording even when the server answered with an error")
+    allow_failure: bool
+    @cli.Command(value_name: "SECONDS", help: "Give up when the server is quiet for this long", default: "120")
+    quiet: u64
+}
+
+/// Records a coding agent once and replays it in your tests.
+@derive(cli.Command)
+@cli.Command(name: "vile", version: "vile 0.2.0")
+priv enum Vile {
+    /// Ask an agent one question and save the conversation
+    Record(Record)
+    /// Sit between your app and its agent, and save what they say
+    Tap(Tap)
+    /// Be the agent: answer your app from a recording
+    Play(Play)
+    /// Run a recording against this version of vile and print what happened
+    Replay(Replay)
+    /// Look for keys in recordings
+    Audit(Audit)
+    /// Find out whether an agent respects no, cancels, and cleans up
+    Check(Check)
+    /// Be a small scripted agent, to try things without a real one
+    Fake(Fake)
+    /// Send one request to a model and save the answer
+    Model(Model)
+}
+
+/// Runs the command line.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let command = cli.parse<Vile>(std.os.args()) catch { usage => return cli.report(usage) }
+        let ended = provide { std.os.Libc } { try run(command) }
+        match ended {
+            .Ok(code) => code
+            .Err(problem) => {
+                complain(problem.explain())
+                if problem is .Interrupted { 130 } else { 1 }
+            }
+        }
+    }
+}
+
+priv fn run(command: Vile) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { vile.Error } {
+    match command {
+        .Record(options) => record(options)?
+        .Tap(options) => tap(options)?
+        .Play(options) => play(options)?
+        .Replay(options) => replay(options)?
+        .Audit(options) => audit(options)?
+        .Check(options) => check(options)?
+        .Fake(options) => fake(options)?
+        .Model(options) => model(options)?
+    }
+}
+
+priv fn complain(text: str) needs { std.sys.Env, std.sys.Stdio } {
+    let secrets = vile_cli.live.secrets_around()
+    std.sys.Stdio.eprintln("vile: ${vile.redact(text, secrets.view_of()) ?? "an error that could not be shown safely"}")
+}
+
+priv fn print(text: str) needs { std.sys.Stdio } fails { vile.Error } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { path, kind } => fail .Io { doing: "write the output", path, reason: "$kind" }
+    }
+}
+
+priv fn protocol_of(name: ProtocolName) -> vile.Protocol {
+    match name { .AcpV1 => .AcpV1, .AcpV2 => .AcpV2, .Codex => .Codex }
+}
+
+priv fn wrong(what: str, reason: str) -> vile.Error { vile.Error.Io { doing: "understand the command line", path: what.clone(), reason: reason.clone() } }
+
+priv fn secret(name: str) -> vile.Secret needs { std.sys.Env } fails { vile.Error } {
+    let value = std.sys.Env.var(name) ?? ""
+    if value.trim().is_empty() { fail wrong("--secret-env $name", "that variable is not set") }
+    vile.Secret { name: name.clone(), value }
+}
+
+priv fn agent_of(launch: Launch) -> vile_cli.live.Agent needs { std.sys.Env } fails { vile.Error } {
+    if launch.command.is_empty() { fail wrong("PROGRAM", "say which agent to run, after --") }
+    let env: Vec<vile_cli.live.Variable> = []
+    for given in launch.env {
+        let (name, value) = match (try given.find("=")) {
+            .Ok(at) => (part(given, 0, at), part(given, at + 1, given.len()))
+            .Err(_) => {
+                let .Some(mine) = std.sys.Env.var(given) else { fail wrong("--env $given", "that variable is not set") }
+                (given.clone(), mine)
+            }
+        }
+        env.push(vile_cli.live.Variable { name, value })
+    }
+    vile_cli.live.Agent {
+        program: launch.command[0].clone()
+        args: [launch.command[i].clone() for i in 1..launch.command.len()]
+        protocol: protocol_of(launch.protocol)
+        home: match launch.home { .Fresh => .Fresh, .Mine => .Mine }
+        sandbox: launch.sandbox
+        env
+        secrets: [secret(name)? for name in launch.secret_env]
+        silence_ns: launch.quiet * 1_000_000_000
+    }
+}
+
+priv fn part(text: str, start: u64, end: u64) -> str {
+    let slice: view str = text[start..end]
+    slice.to_owned()
+}
+
+priv fn clean(text: str, secrets: Vec<vile.Secret>) -> str fails { vile.Error } { vile.redact(text, secrets.view_of())? }
+
+priv fn tenths(ns: u64) -> str { "${ns / 1_000_000_000}.${ns / 100_000_000 % 10}" }
+
+priv fn title(text: str) -> str {
+    let lines = text.trim().split("\n")
+    if lines.len() > 1 { "${lines[0]} ..." } else { lines[0].clone() }
+}
+
+priv fn turn_text(turn: vile.Turn) -> str {
+    let out: Vec<str> = []
+    if !turn.text.is_empty() { out.push(turn.text.clone()) }
+    for tool in turn.tools { out.push("  tool: ${title(tool.title)} (${tool.status})") }
+    for asked in turn.permissions {
+        let reply = match asked.reply { .Picked { option } => option, .Cancelled => "cancelled", .Error => "an error" }
+        out.push("  asked: ${title(asked.title)}: $reply")
+    }
+    for method in turn.refused { out.push("  asked vile for $method, which it does not offer") }
+    for problem in turn.problems { out.push("  broke the protocol: $problem") }
+    out.push(match turn.stop {
+        .Done => "  ended: done"
+        .Cancelled => "  ended: cancelled"
+        .Other { reason } => "  ended: $reason"
+        .Failed { trouble: .SignIn, message } => "  failed: not signed in: $message"
+        .Failed { trouble: .Limit, message } => "  failed: over a limit: $message"
+        .Failed { trouble: .Other, message } => "  failed: $message"
+    })
+    "${std.text.join(out, "\n")}\n"
+}
+
+priv fn record(options: Record) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { vile.Error } {
+    let agent = agent_of(options.launch)?
+    let secrets = agent.all_secrets()
+    let run = vile_cli.live.record(agent, vile.Ask {
+        prompt: options.prompt.clone()
+        answer: match options.answer { .Allow => .Allow, .Reject => .Reject, .Cancel => .Cancel, .Unoffered => .Unoffered, .Error => .Error }
+        cancel: match options.cancel {
+            .None => .Never
+            .Some(.FirstUpdate) => .FirstUpdate
+            .Some(.Permission) => .Permission
+            .Some(.ToolCall) => .ToolCall
+        }
+    })?
+    print(clean(turn_text(run.turn), secrets)?)?
+    for name in run.goodbye.left_behind { std.sys.Stdio.eprintln("vile: the agent left $name running, so vile stopped it") }
+    if !run.goodbye.on_its_own { std.sys.Stdio.eprintln("vile: the agent did not leave when its input closed, so vile stopped it") }
+    if run.turn.stop is .Failed { .. } && !options.allow_failure {
+        std.sys.Stdio.eprintln("vile: not saved, because the turn failed. Use --allow-failure to keep it")
+        return 1
+    }
+    vile_cli.live.save(options.file, run.recording, secrets.view_of())?
+    std.sys.Stdio.eprintln("vile: saved ${run.recording.steps.len()} lines in ${options.file}. Its longest silence was ${tenths(run.goodbye.longest_silence_ns)} s. Read the lines before you share them")
+    0
+}
+
+priv fn is_model(text: str) -> bool {
+    let .Some(value) = json(text) else { return false }
+    (try value.get("provider")).is_ok()
+}
+
+priv fn json(text: str) -> Option<std.json.Value> { (try std.json.decode_value_bytes(text, 128)).ok() }
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } fails { vile.Error } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: at, kind } => fail .Io { doing: "read a file", path: at, reason: "$kind" }
+        std.Malformed { .. } => fail .Io { doing: "read a file", path: path.clone(), reason: "it is not UTF-8 text" }
+    }
+}
+
+priv fn replay(options: Replay) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { vile.Error } {
+    let text = text_of(options.file)?
+    if is_model(text) {
+        let recording = vile.ModelRecording.parse(text)?
+        for step in recording.steps { print(answer_text(recording.provider, step.answer, options.json)?)? }
+        return 0
+    }
+    let turn = vile.replay(vile.Recording.parse(text)?)?
+    print(if options.json { "${std.json.encode(turn)}\n" } else { turn_text(turn) })?
+    0
+}
+
+priv fn audit(options: Audit) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { vile.Error } {
+    if options.files.is_empty() { fail wrong("FILE", "say which recordings to look at") }
+    let secrets = vile_cli.live.secrets_around()
+    for name in options.secret_env { secrets.push(secret(name)?) }
+    let found: u64 = 0
+    for file in options.files {
+        let text = text_of(file)?
+        let leaks = if is_model(text) {
+            vile.ModelRecording.parse(text)?.leaks(secrets.view_of())?
+        } else {
+            vile.Recording.parse(text)?.leaks(secrets.view_of())?
+        }
+        for leak in leaks { print("$file: line ${leak.step + 1}: ${leak.name} at ${clean(leak.path, secrets)?}\n")? }
+        if leaks.is_empty() { print("$file: nothing found\n")? }
+        found += leaks.len()
+    }
+    if found > 0 { 1 } else { 0 }
+}
+
+priv fn answer_text(provider: vile.Provider, answer: vile.ModelAnswer, json: bool) -> str fails { vile.Error } {
+    if answer.status < 200 || answer.status > 299 { return "  failed: HTTP ${answer.status}: ${answer.body.trim()}\n" }
+    let turn = vile.read_model_stream(provider, answer.body)?
+    if json { return "${std.json.encode(turn)}\n" }
+    let out: Vec<str> = []
+    if !turn.text.is_empty() { out.push(turn.text.clone()) }
+    for tool in turn.tools { out.push("  tool: ${tool.name} ${tool.input}") }
+    if turn.usage is .Some(usage) { out.push("  used: ${usage.input} tokens in, ${usage.output} out") }
+    if turn.error is .Some(message) { out.push("  failed: $message") } else if turn.stop.is_empty() {
+        out.push("  failed: the answer was cut off")
+    } else { out.push("  ended: ${turn.stop}") }
+    "${std.text.join(out, "\n")}\n"
+}
+
+priv fn model(options: Model) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { vile.Error } {
+    let secrets = vile_cli.live.secrets_around()
+    let key: Option<vile.Secret> = .None
+    if options.secret_env is .Some(name) {
+        let mine = secret(name)?
+        secrets.push(mine.clone())
+        key = .Some(mine)
+    }
+    let provider: vile.Provider = match options.provider { .Openai => .OpenAi, .Anthropic => .Anthropic, .Chat => .Chat }
+    let run = vile_cli.live.call_model(vile_cli.live.ModelCall { provider, url: options.url.clone(), body: text_of(options.body)?, key, silence_ns: options.quiet * 1_000_000_000 })?
+    let said = answer_text(provider, run.answer, false)?
+    print(clean(said, secrets)?)?
+    if said.contains("\n  failed: ") || said.starts_with("  failed: ") {
+        if !options.allow_failure {
+            std.sys.Stdio.eprintln("vile: not saved, because the call failed. Use --allow-failure to keep it")
+            return 1
+        }
+    }
+    vile_cli.live.save_model(options.file, run.recording, secrets.view_of())?
+    std.sys.Stdio.eprintln("vile: saved the call in ${options.file}. Read it before you share it")
+    0
+}

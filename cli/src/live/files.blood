@@ -1,0 +1,17 @@
+namespace vile_cli.live
+
+/// Writes a recording to a file, all of it or nothing. Refuses one that still holds a secret.
+pub fn save(path: str, recording: vile.Recording, secrets: [vile.Secret]) needs { std.sys.Fs } fails { vile.Error } {
+    for leak in recording.leaks(secrets)? { fail .Leak { name: leak.name.clone(), step: leak.step } }
+    write_file(path, recording.to_text())?
+}
+
+/// Like `save`, for a model recording.
+pub fn save_model(path: str, recording: vile.ModelRecording, secrets: [vile.Secret]) needs { std.sys.Fs } fails { vile.Error } {
+    for leak in recording.leaks(secrets)? { fail .Leak { name: leak.name.clone(), step: leak.step } }
+    write_file(path, recording.to_text())?
+}
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { vile.Error } {
+    std.sys.write_text(path, text) catch { problem => fail io_failure("save the recording", problem) }
+}

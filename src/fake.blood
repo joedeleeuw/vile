@@ -1,0 +1,223 @@
+namespace vile
+
+/// One thing a `FakeAgent` does in its turn.
+@derive(Eq, Show, std.Json)
+pub enum Beat {
+    Say { text: str }
+    Think { text: str }
+    UseTool { call: ToolCall }
+    /// Asks with one option per kind, such as `allow_once` and `reject_once`, then goes on with one of the two lists.
+    AskPermission { title: str, options: Vec<str>, allowed: Vec<Beat>, refused: Vec<Beat> }
+    /// Calls a method of the app and goes on without waiting for the reply.
+    CallApp { method: str, params: str }
+    /// Stays silent until the app cancels.
+    WaitForCancel
+    /// Ends the turn with a JSON-RPC error. In ACP version 2 it has to be the first beat of a turn.
+    Fail { code: i64, message: str }
+    /// Writes a line exactly as given.
+    Raw { line: str }
+}
+
+priv enum FakeState {
+    Idle
+    Running { prompt: str }
+    WaitingForCancel { prompt: str }
+    WaitingForAnswer { prompt: str, request: str, allowed: Vec<Beat>, refused: Vec<Beat> }
+}
+
+/// A scripted agent that needs no program, model or network.
+pub struct FakeAgent {
+    priv protocol: Protocol
+    priv turns: Vec<Vec<Beat>>
+    priv played: u64 = 0
+    priv todo: Vec<Beat> = []
+    priv state: FakeState = .Idle
+    priv next_id: u64 = 100
+}
+
+/// Makes an agent that plays one list of beats for each prompt.
+pub fn FakeAgent.new(protocol: Protocol, turns: Vec<Vec<Beat>>) -> FakeAgent {
+    FakeAgent { protocol, turns: turns.clone() }
+}
+
+priv const FAKE_SESSION: str = "fake-session"
+priv const FAKE_TURN: str = "fake-turn"
+
+/// Takes one line from the app and returns the agent's lines.
+pub fn FakeAgent.hear(mut agent: FakeAgent, line: str) -> Vec<str> {
+    let message = match (try read_message(agent.protocol, line)) {
+        .Ok(found) => found
+        .Err(NotAMessage { why }) => return [reply_error(agent.protocol, "null", -32700, "not a message, because $why")]
+    }
+    let out: Vec<str> = []
+    match message {
+        .Request { id, method, params } => hear_app_request(mut agent, id, method, params, mut out)
+        .Notice { method, .. } => if method == "session/cancel" { stop_early(mut agent, mut out) }
+        .Result { id, result } => hear_app_answer(mut agent, id, allows(agent.protocol, result), mut out)
+        .Failure { id, .. } => hear_app_answer(mut agent, id, false, mut out)
+    }
+    out
+}
+
+priv fn hear_app_request(mut agent: FakeAgent, id: str, method: str, params: std.json.Value, mut out: Vec<str>) {
+    if method == "initialize" {
+        out.push(reply(agent.protocol, id, match agent.protocol {
+            .AcpV1 => r#"{"protocolVersion":1,"agentInfo":{"name":"fake","version":"1"},"agentCapabilities":{},"authMethods":[]}"#
+            .AcpV2 => r#"{"protocolVersion":2,"info":{"name":"fake","version":"1"},"capabilities":{}}"#
+            .Codex => r#"{"userAgent":"fake/1"}"#
+        }))
+    } else if method == "session/new" {
+        out.push(reply(agent.protocol, id, fill(r#"{"sessionId":"@"}"#, [FAKE_SESSION])))
+    } else if method == "thread/start" {
+        out.push(reply(agent.protocol, id, fill(r#"{"thread":{"id":"@"}}"#, [FAKE_SESSION])))
+    } else if method == "session/prompt" || method == "turn/start" {
+        start_fake_turn(mut agent, id, mut out)
+    } else if method == "turn/interrupt" && text_at(params, "turnId") != FAKE_TURN {
+        out.push(reply_error(agent.protocol, id, -32602, "turn/interrupt needs the turnId of the running turn"))
+    } else if method == "turn/interrupt" {
+        out.push(reply(agent.protocol, id, "{}"))
+        stop_early(mut agent, mut out)
+    } else {
+        out.push(reply_error(agent.protocol, id, -32601, "the fake agent has no method $method"))
+    }
+}
+
+priv fn start_fake_turn(mut agent: FakeAgent, id: str, mut out: Vec<str>) {
+    if agent.played >= agent.turns.len() {
+        out.push(reply_error(agent.protocol, id, -32603, "the fake agent's script has no more turns"))
+        return
+    }
+    agent.todo = agent.turns[agent.played].clone()
+    agent.played += 1
+    agent.state = .Running { prompt: id.clone() }
+    match agent.protocol {
+        .AcpV1 => ()
+        .AcpV2 => if agent.todo.is_empty() || !(agent.todo[0] is .Fail { .. }) {
+            out.push(reply(agent.protocol, id, r#"{"messageId":"prompt-1"}"#))
+            out.push(acp_update(r#"{"sessionUpdate":"state_update","state":"running"}"#))
+        }
+        .Codex => out.push(reply(agent.protocol, id, fill(r#"{"turn":{"id":"@","items":[],"status":"inProgress"}}"#, [FAKE_TURN])))
+    }
+    play(mut agent, id, mut out)
+}
+
+priv fn acp_update(update: str) -> str {
+    fill(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"@","update":@}}"#, [FAKE_SESSION, update.clone()])
+}
+
+priv fn codex_notice(method: str, rest: str) -> str {
+    fill(r#"{"method":"@","params":{"threadId":"@","turnId":"@",@}}"#, [method.clone(), FAKE_SESSION, FAKE_TURN, rest.clone()])
+}
+
+priv fn speech(agent: FakeAgent, text: str, thought: bool) -> str {
+    if agent.protocol is .Codex {
+        let method = if thought { "item/reasoning/summaryTextDelta" } else { "item/agentMessage/delta" }
+        return codex_notice(method, fill(r#""itemId":"@","delta":@"#, [if thought { "thought-1" } else { "message-1" }, json_text(text)]))
+    }
+    let kind = if thought { "agent_thought_chunk" } else { "agent_message_chunk" }
+    acp_update(fill(r#"{"sessionUpdate":"@","messageId":"message-1","content":{"type":"text","text":@}}"#, [kind, json_text(text)]))
+}
+
+priv fn tool_line(agent: FakeAgent, call: ToolCall) -> str {
+    let id = json_text(call.id)
+    let title = json_text(call.title)
+    let status = json_text(call.status)
+    if agent.protocol is .Codex {
+        let method = if call.status == "completed" || call.status == "failed" { "item/completed" } else { "item/started" }
+        return codex_notice(method, fill(r#""item":{"type":"commandExecution","id":@,"command":@,"status":@}"#, [id, title, status]))
+    }
+    let input = if call.input.is_empty() { "null" } else { call.input.clone() }
+    acp_update(fill(r#"{"sessionUpdate":"tool_call_update","toolCallId":@,"title":@,"kind":@,"status":@,"rawInput":@}"#, [id, title, json_text(call.kind), status, input]))
+}
+
+priv fn permission_line(agent: FakeAgent, id: str, title: str, options: Vec<str>) -> str {
+    let session = json_text(FAKE_SESSION)
+    let name = json_text(title)
+    if agent.protocol is .Codex {
+        return fill(r#"{"id":@,"method":"item/commandExecution/requestApproval","params":{"threadId":@,"turnId":"@","itemId":"ask-1","command":@}}"#, [id.clone(), session, FAKE_TURN, name])
+    }
+    let offered = [fill(r#"{"optionId":@,"name":@,"kind":@}"#, [json_text("option-$kind"), json_text(kind), json_text(kind)]) for kind in options]
+    let list = std.text.join(offered, ",")
+    let subject = if agent.protocol is .AcpV2 { "\"title\":$name" } else { "\"toolCall\":{\"toolCallId\":\"ask-1\",\"title\":$name}" }
+    fill(r#"{"jsonrpc":"2.0","id":@,"method":"session/request_permission","params":{"sessionId":@,@,"options":[@]}}"#, [id.clone(), session, subject, list])
+}
+
+priv fn take_id(mut agent: FakeAgent) -> str {
+    agent.next_id += 1
+    "${agent.next_id - 1}"
+}
+
+priv fn play(mut agent: FakeAgent, prompt: str, mut out: Vec<str>) {
+    let beats = std.mem.replace(mut agent.todo, [])
+    for i in 0..beats.len() {
+        match beats[i].clone() {
+            .Say { text } => out.push(speech(agent, text, false))
+            .Think { text } => out.push(speech(agent, text, true))
+            .UseTool { call } => out.push(tool_line(agent, call))
+            .Raw { line } => out.push(line)
+            .CallApp { method, params } => {
+                let head = if agent.protocol is .Codex { "" } else { r#""jsonrpc":"2.0","# }
+                out.push(fill(r#"{@"id":@,"method":@,"params":@}"#, [head, take_id(mut agent), json_text(method), params]))
+            }
+            .AskPermission { title, options, allowed, refused } => {
+                let request = take_id(mut agent)
+                out.push(permission_line(agent, request, title, options))
+                agent.state = .WaitingForAnswer { prompt: prompt.clone(), request, allowed, refused }
+                agent.todo = beats.view_of()[(i + 1)..beats.len()].to_vec()
+                return
+            }
+            .WaitForCancel => {
+                agent.state = .WaitingForCancel { prompt: prompt.clone() }
+                return
+            }
+            .Fail { code, message } => {
+                end_fake_turn(mut agent, prompt, .Failed { trouble: trouble_of(code), message }, code, mut out)
+                return
+            }
+        }
+    }
+    end_fake_turn(mut agent, prompt, .Done, 0, mut out)
+}
+
+priv fn end_fake_turn(mut agent: FakeAgent, prompt: str, stop: Stop, code: i64, mut out: Vec<str>) {
+    agent.state = .Idle
+    agent.todo = []
+    if stop is .Failed { message, .. } {
+        out.push(if agent.protocol is .Codex {
+            codex_notice("turn/completed", fill(r#""turn":{"id":"@","items":[],"status":"failed","error":{"message":@}}"#, [FAKE_TURN, json_text(message)]))
+        } else { reply_error(agent.protocol, prompt, code, message) })
+        return
+    }
+    let cancelled = stop is .Cancelled
+    let reason = if cancelled { "cancelled" } else { "end_turn" }
+    out.push(match agent.protocol {
+        .AcpV1 => reply(agent.protocol, prompt, fill(r#"{"stopReason":"@"}"#, [reason]))
+        .AcpV2 => acp_update(fill(r#"{"sessionUpdate":"state_update","state":"idle","stopReason":"@"}"#, [reason]))
+        .Codex => codex_notice("turn/completed", fill(r#""turn":{"id":"@","items":[],"status":"@"}"#, [FAKE_TURN, if cancelled { "interrupted" } else { "completed" }]))
+    })
+}
+
+priv fn stop_early(mut agent: FakeAgent, mut out: Vec<str>) {
+    let prompt = match agent.state {
+        .Idle => return
+        .Running { prompt } | .WaitingForCancel { prompt } => prompt.clone()
+        .WaitingForAnswer { prompt, .. } => prompt.clone()
+    }
+    end_fake_turn(mut agent, prompt, .Cancelled, 0, mut out)
+}
+
+priv fn allows(protocol: Protocol, result: std.json.Value) -> bool {
+    if protocol is .Codex { return text_at(result, "decision") == "accept" }
+    let outcome = field(result, "outcome")
+    text_at(outcome, "outcome") == "selected" && text_at(outcome, "optionId").starts_with("option-allow")
+}
+
+priv fn hear_app_answer(mut agent: FakeAgent, id: str, allowed_now: bool, mut out: Vec<str>) {
+    let .WaitingForAnswer { prompt, request, allowed, refused } = agent.state.clone() else { return }
+    if request != id { return }
+    let next = if allowed_now { allowed } else { refused }
+    next.append_cloned(agent.todo)
+    agent.todo = next
+    agent.state = .Running { prompt: prompt.clone() }
+    play(mut agent, prompt, mut out)
+}

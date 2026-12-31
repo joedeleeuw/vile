@@ -1,0 +1,8 @@
+Package {
+    name: "vile_examples"
+    version: "0.2.0"
+    src: "src"
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "vile", caps: [] }]
+}

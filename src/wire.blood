@@ -1,0 +1,139 @@
+namespace vile
+
+/// The two-way pipe to an agent. Write a layer for it to talk to a real program.
+pub service Wire {
+    fn send(line: str) fails { Error }
+    /// Waits for the agent. Returns `Silent` when it gives up, so callers need no clock.
+    fn receive() -> Heard fails { Error }
+    /// The last lines the agent wrote to standard error.
+    fn stderr() -> Vec<str>
+}
+
+/// Sends one prompt through `Wire` and follows the agent until its turn ends.
+pub fn ask(protocol: Protocol, cwd: str, ask: Ask) -> Turn needs { Wire } fails { Error } {
+    converse(protocol, cwd, ask)?.0
+}
+
+/// Like `ask`, and also returns the conversation with `secrets` and the folder name taken out.
+pub fn record(protocol: Protocol, cwd: str, ask: Ask, secrets: [Secret]) -> (Turn, Recording) needs { Wire } fails { Error } {
+    let (turn, steps) = converse(protocol, cwd, ask)?
+    let recording = Recording { protocol, ask: .Some(ask.clone()), steps }
+    let places: Vec<Place> = if cwd.starts_with("/") { [Place { path: cwd.clone(), label: WORK }] } else { [] }
+    recording.clean(secrets, places.view_of())?
+    (turn, recording)
+}
+
+/// Asks the recorded question again and lets the recording answer.
+/// Fails if vile now says anything different, or if part of the recording is left over.
+pub fn replay(recording: Recording) -> Turn fails { Error } {
+    let .Some(question) = recording.ask else {
+        fail .BadRecording { detail: "another app did the talking, so there is no question to ask again. Use `vile play` or a Player" }
+    }
+    provide { Wire.Replay(recording) } {
+        let turn = ask(recording.protocol, folder_of(recording), question)?
+        let left = Progress.left()
+        if left > 0 { fail .Unfinished { left } }
+        turn
+    }
+}
+
+priv fn folder_of(recording: Recording) -> str {
+    for step in recording.steps {
+        let .Some(line) = parse_json(step.line) else { continue }
+        let folder = text_at(field(line, "params"), "cwd")
+        if step.from is .App && !folder.is_empty() && folder != WORK { return folder }
+    }
+    "/work"
+}
+
+priv fn converse(protocol: Protocol, cwd: str, ask: Ask) -> (Turn, Vec<Step>) needs { Wire } fails { Error } {
+    let talk = open_talk(protocol, cwd, ask)
+    let steps: Vec<Step> = []
+    let next = hello(mut talk)
+    while true {
+        for line in next {
+            steps.push(Step { from: .App, line: line.clone() })
+            Wire.send(line)?
+        }
+        if talk.stage is .Over { break }
+        next = match Wire.receive()? {
+            .Line { text } => hear_line(mut talk, mut steps, text)?
+            .BadUtf8 { text } => {
+                talk.problems.push("line ${talk.heard + 1}: not valid UTF-8")
+                hear_line(mut talk, mut steps, text)?
+            }
+            .TooLong => {
+                talk.heard += 1
+                talk.problems.push("line ${talk.heard}: longer than the limit, so it was dropped")
+                []
+            }
+            .Silent => fail .Silent { waiting_for: waiting_for(talk), stderr: Wire.stderr() }
+            .Closed { status } => fail .Exited { waiting_for: waiting_for(talk), status, stderr: Wire.stderr() }
+        }
+    }
+    (turn_of(talk), steps)
+}
+
+priv fn hear_line(mut talk: Talk, mut steps: Vec<Step>, text: str) -> Vec<str> fails { Error } {
+    talk.heard += 1
+    steps.push(Step { from: .Agent, line: text.clone() })
+    hear(mut talk, text)?
+}
+
+/// How much of a recording is still to come.
+pub service Progress {
+    fn left() -> u64
+}
+
+priv struct Queue<T> { source: T, lines: Vec<str> }
+
+priv fn next_line<T>(mut queue: Queue<T>, ended: Heard) -> Heard {
+    if queue.lines.is_empty() { return ended.clone() }
+    let line = std.Vec.remove(mut queue.lines, 0) catch { NotFound => return ended.clone() }
+    .Line { text: line }
+}
+
+priv fn hold<T>(move source: T, move lines: Vec<str>) -> std.sync.Shared<std.sync.Mutex<Queue<T>>> {
+    std.sync.Shared.new_mutex(Queue { source: move source, lines: move lines })
+}
+
+priv fn hold_agent(move agent: FakeAgent) -> std.sync.Shared<std.sync.Mutex<Queue<FakeAgent>>> { hold(move agent, []) }
+
+priv fn drop_agent(move state: std.sync.Shared<std.sync.Mutex<Queue<FakeAgent>>>) { std.sync.Shared.release_mutex(move state) }
+
+/// Talks to a `FakeAgent`. An agent with nothing to say is `Silent`.
+pub layer Wire.Fake(move agent: FakeAgent): Wire {
+    let state: std.sync.Shared<std.sync.Mutex<Queue<FakeAgent>>> = hold_agent(move agent)
+    defer drop_agent(move state)
+    fn send(line: str) fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut queue => queue.lines.append_move(queue.source.hear(line)) }
+    }
+    fn receive() -> Heard fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut queue => next_line(mut queue, .Silent) }
+    }
+    fn stderr() -> Vec<str> { [] }
+}
+
+priv fn hold_player(recording: Recording) -> std.sync.Shared<std.sync.Mutex<Queue<Player>>> {
+    let player = Player.open(recording)
+    let first = player.start()
+    hold(move player, move first)
+}
+
+priv fn drop_player(move state: std.sync.Shared<std.sync.Mutex<Queue<Player>>>) { std.sync.Shared.release_mutex(move state) }
+
+/// Talks to a recording. Your own client can run on this instead of a real agent.
+pub layer Wire.Replay(recording: Recording): Wire, Progress {
+    let state: std.sync.Shared<std.sync.Mutex<Queue<Player>>> = hold_player(recording)
+    defer drop_player(move state)
+    fn send(line: str) fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut queue => queue.lines.append_move(queue.source.hear(line)?) }
+    }
+    fn receive() -> Heard fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut queue =>
+            next_line(mut queue, if queue.source.left() == 0 { .Closed { status: .None } } else { .Silent })
+        }
+    }
+    fn stderr() -> Vec<str> { [] }
+    fn left() -> u64 { std.sync.Shared.with_mutex(state) { mut queue => queue.source.left() } }
+}

@@ -1,0 +1,20 @@
+namespace vile_examples
+
+/// The app: what it shows for an answer from a model server.
+priv fn shown(answer: vile.ModelAnswer) -> str fails { vile.Error } {
+    if answer.status == 429 { return "Too busy. Try again soon." }
+    let turn = vile.read_model_stream(.Anthropic, answer.body)?
+    if turn.error is .Some(message) { return "Sorry: $message" }
+    if turn.stop.is_empty() { return "${turn.text} (the answer was cut off)" }
+    turn.text
+}
+
+test "the app handles good, busy, broken and cut answers" {
+    let hello = vile.model_stream(.Anthropic, [vile.ModelBeat.Say { text: "Hello" }, vile.ModelBeat.Stop { reason: "end_turn" }])
+    let broken = vile.model_stream(.Anthropic, [vile.ModelBeat.Say { text: "Hel" }, vile.ModelBeat.Fail { message: "overloaded" }])
+    let cut = vile.model_stream(.Anthropic, [vile.ModelBeat.Say { text: "Hel" }])
+    assert shown(vile.ModelAnswer { status: 200, body: hello })? == "Hello"
+    assert shown(vile.ModelAnswer { status: 429, body: "{}" })? == "Too busy. Try again soon."
+    assert shown(vile.ModelAnswer { status: 200, body: broken })? == "Sorry: overloaded"
+    assert shown(vile.ModelAnswer { status: 200, body: cut })? == "Hel (the answer was cut off)"
+}

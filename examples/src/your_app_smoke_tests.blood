@@ -1,0 +1,38 @@
+namespace vile_examples
+
+/// The app: finds the commands an agent ran in the lines it sent.
+priv fn commands_in(lines: Vec<str>) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    for line in lines {
+        let .Some(params) = std.json.Cursor.new(line).opt_field("params")? else { continue }
+        let .Some(item) = params.opt_field("item")? else { continue }
+        if item.opt_str("command")?.is_some() && item.opt_str("status")? == .Some("completed") { out.push(item.field("command")?.as_str()?) }
+    }
+    out
+}
+
+test "the app lists the command that Codex ran" {
+    provide { std.sys.SystemFs } {
+        let recording = vile.Recording.parse(std.sys.Fs.read_text("examples/recordings/codex-hello.json")?)?
+        let codex = vile.Player.open(recording)
+        let _ = codex.hear(r#"{"id":"a","method":"initialize","params":{"clientInfo":{"name":"my-app","version":"1"}}}"#)?
+        let _ = codex.hear(r#"{"method":"initialized","params":{}}"#)?
+        let opened = codex.hear(r#"{"id":"b","method":"thread/start","params":{"cwd":"/tmp/my-app","approvalPolicy":"untrusted"}}"#)?
+        let thread = std.json.Cursor.new(opened[0]).field("result")?.field("thread")?.field("id")?.as_str()?
+        let question = "Run the command: echo hello > hello.txt && cat hello.txt"
+        let asked = codex.hear("{\"id\":\"c\",\"method\":\"turn/start\",\"params\":{\"threadId\":\"$thread\",\"input\":[{\"type\":\"text\",\"text\":\"$question\"}]}}")?
+        assert commands_in(asked)?.is_empty()
+        let ended = codex.hear(r#"{"id":0,"result":{"decision":"accept"}}"#)?
+        assert commands_in(ended)?[0].contains("echo hello > hello.txt")
+        assert codex.left() == 0
+    }
+}
+
+test "a changed question does not get the old answer" {
+    provide { std.sys.SystemFs } {
+        let recording = vile.Recording.parse(std.sys.Fs.read_text("examples/recordings/codex-hello.json")?)?
+        recording.ask = .Some(vile.Ask { prompt: "Delete hello.txt", answer: .Allow })
+        let changed = try vile.replay(recording)
+        assert changed is .Err(.Mismatch { path: "$.params.input[0].text", .. })
+    }
+}

@@ -1,0 +1,52 @@
+namespace vile
+
+priv enum Message {
+    Request { id: str, method: str, params: std.json.Value }
+    Notice { method: str, params: std.json.Value }
+    Result { id: str, result: std.json.Value }
+    Failure { id: str, code: i64, message: str, details: std.json.Value }
+}
+
+priv struct NotAMessage { why: str }
+
+priv fn read_id(id: std.json.Value) -> str fails { NotAMessage } {
+    match id {
+        .Number { .. } | .Str { .. } | .Null => "${id}"
+        _ => fail NotAMessage { why: "its id is neither text nor a number" }
+    }
+}
+
+priv fn read_failure(id: str, error: std.json.Value) -> Message fails { NotAMessage } {
+    let code = match field(error, "code") {
+        .Number { value } => std.num.parse_i64(value.text) catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail NotAMessage { why: "its error code is not a whole number" }
+        }
+        _ => fail NotAMessage { why: "its error has no code" }
+    }
+    .Failure { id: id.clone(), code, message: text_at(error, "message"), details: field(error, "data") }
+}
+
+priv fn read_message(protocol: Protocol, line: str) -> Message fails { NotAMessage } {
+    let .Some(value) = parse_json(line) else { fail NotAMessage { why: "it is not JSON" } }
+    if value is .List { .. } { fail NotAMessage { why: "it is a JSON-RPC batch, which agents may not send" } }
+    if !(value is .Object { .. }) { fail NotAMessage { why: "it is not a JSON object" } }
+    if !(protocol is .Codex) && text_at(value, "jsonrpc") != "2.0" {
+        fail NotAMessage { why: "it does not say \"jsonrpc\":\"2.0\"" }
+    }
+    let has_id = (try value.get("id")).is_ok()
+    let has_result = (try value.get("result")).is_ok()
+    let has_error = (try value.get("error")).is_ok()
+    if (try value.get("method")).is_ok() {
+        let method = text_at(value, "method")
+        if method.is_empty() { fail NotAMessage { why: "its method is not text" } }
+        if has_result || has_error { fail NotAMessage { why: "it has both a method and a reply" } }
+        let params = field(value, "params")
+        if !has_id { return .Notice { method, params } }
+        return .Request { id: read_id(field(value, "id"))?, method, params }
+    }
+    if !has_id { fail NotAMessage { why: "it has no method and no id" } }
+    if has_result == has_error { fail NotAMessage { why: "a reply needs a result or an error, not both" } }
+    let id = read_id(field(value, "id"))?
+    if has_error { return read_failure(id, field(value, "error"))? }
+    .Result { id, result: field(value, "result") }
+}

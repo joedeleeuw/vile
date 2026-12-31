@@ -1,0 +1,72 @@
+namespace vile_cli.live
+
+/// One request to a model server.
+@derive(Eq)
+pub struct ModelCall {
+    pub provider: vile.Provider
+    pub url: str
+    /// The JSON to send, exactly as it goes out.
+    pub body: str
+    /// Goes out as `x-api-key` for Anthropic and as a bearer token for the others.
+    pub key: Option<vile.Secret> = .None
+    /// Counted in whole seconds, and at least one.
+    pub silence_ns: u64 = SILENCE_NS
+}
+
+@derive(Eq, Show)
+pub struct ModelRun {
+    /// What the server sent, secrets included.
+    pub answer: vile.ModelAnswer
+    /// Already cleaned.
+    pub recording: vile.ModelRecording
+}
+
+priv fn curl_text(text: str) -> str {
+    "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")}\""
+}
+
+priv fn curl_settings(call: ModelCall) -> str {
+    let quiet = std.num.max(call.silence_ns / 1_000_000_000, 1)
+    let lines: Vec<str> = [
+        "silent", "show-error", "no-buffer", "globoff", r#"proto = "=http,https""#
+        "speed-limit = 1", "speed-time = $quiet"
+        r#"write-out = "%{stderr}%{http_code}""#
+        r#"header = "content-type: application/json""#
+        "url = ${curl_text(call.url)}"
+        "data-raw = ${curl_text(call.body)}"
+    ]
+    if call.provider is .Anthropic { lines.push(r#"header = "anthropic-version: 2023-06-01""#) }
+    if call.key is .Some(key) {
+        let header = if call.provider is .Anthropic { "x-api-key: ${key.value.trim()}" } else { "authorization: Bearer ${key.value.trim()}" }
+        lines.push("header = ${curl_text(header)}")
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// Sends the request with `curl` and records it. The key and the body go in through a pipe, never on the command line.
+/// An error from the server is an answer with that status, not a failure.
+pub fn call_model(call: ModelCall) -> ModelRun needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vile.Error } {
+    let doing = "call the model"
+    let secrets = secrets_around()
+    if call.key is .Some(key) { secrets.push(key.clone()) }
+    let _ = vile.redact("", secrets.view_of())?
+    let .Some(curl) = std.sys.which("curl", .BinaryOnly) else { fail .Io { doing, path: "curl", reason: "it is not installed" } }
+    let command = std.sys.Command {
+        program: curl, args: ["-q", "-K", "-"], cwd: "/", env: .Some(["PATH=/usr/bin:/bin"])
+        stdout: .Capture, stderr: .Capture, timeout_ns: 0
+    }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options) catch { problem => fail io_failure(doing, problem) }
+    let wrote = try child.write_all(curl_settings(call))
+    let done = child.close() catch { problem => fail io_failure(doing, problem) }
+    if wrote is .Err(problem) && done.status is .Code { code: 0 } { fail io_failure(doing, problem) }
+    let said = done.stderr.trim()
+    if !(done.status is .Code { code: 0 }) {
+        fail .Io { doing, path: vile.redact(call.url, secrets.view_of())?, reason: vile.redact(said, secrets.view_of())? }
+    }
+    let status = std.num.parse_u64(said) catch { std.Malformed { .. } | std.Overflow { .. } => fail .Io { doing, path: "curl", reason: "it gave no HTTP status" } }
+    let answer = vile.ModelAnswer { status: status.to_u16(), body: done.stdout }
+    let recording = vile.ModelRecording { provider: call.provider, steps: [vile.ModelStep { request: call.body.clone(), answer: answer.clone() }] }
+    recording.clean(secrets.view_of(), places_around()?.view_of())?
+    ModelRun { answer, recording }
+}

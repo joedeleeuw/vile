@@ -1,0 +1,124 @@
+namespace vile_cli.live
+
+/// How long an agent may stay completely quiet before a run fails: 2 minutes.
+/// It only catches an agent that hangs. The longest quiet stretch in the measured runs is in `docs/benchmarks.md`.
+pub const SILENCE_NS: u64 = 120_000_000_000
+
+/// How long a program may take to leave after its input closes: 5 seconds.
+pub const LEAVE_NS: u64 = 5_000_000_000
+
+/// Which home folder the program sees.
+@derive(Copy, Eq, Show)
+pub enum Home {
+    /// A new, empty one. The program finds no settings and no sign-in, so it needs a key in its environment.
+    Fresh
+    /// Yours, with your settings and your sign-in. vile never opens or copies those files.
+    Mine
+}
+
+/// One environment variable.
+@derive(Eq)
+pub struct Variable {
+    pub name: str
+    pub value: str
+}
+
+/// A program that speaks an agent protocol on standard input and output.
+@derive(Eq)
+pub struct Agent {
+    pub program: str
+    pub args: Vec<str> = []
+    pub protocol: vile.Protocol = .AcpV1
+    pub home: Home = .Fresh
+    /// Runs the program under `sandbox-exec` on macOS and `bwrap` on Linux. Needs `Home.Fresh`.
+    pub sandbox: bool = false
+    /// Extra variables. Apart from a few basics the program gets nothing from your environment.
+    pub env: Vec<Variable> = []
+    /// Set for the program under `name`, and taken out of everything that is recorded or printed.
+    pub secrets: Vec<vile.Secret> = []
+    pub silence_ns: u64 = SILENCE_NS
+    pub leave_ns: u64 = LEAVE_NS
+}
+
+priv const SECRET_ENDINGS: [str; 9] = ["KEY", "KEYS", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASSPHRASE", "CREDENTIALS", "COOKIE"]
+
+/// True for a name such as `OPENAI_API_KEY` or `github_token`.
+pub fn sounds_secret(name: str) -> bool {
+    let raw: [u8] = name
+    let upper: Vec<u8> = []
+    for i in 0..raw.len { upper.push(if raw[i] >= 'a' && raw[i] <= 'z' { raw[i] - 32u8 } else { raw[i] }) }
+    let text = upper.into_str_lossy()
+    for i in 0..SECRET_ENDINGS.len { if text.ends_with(SECRET_ENDINGS[i]) { return true } }
+    false
+}
+
+/// Everything in this process's environment that has a secret-sounding name.
+pub fn secrets_around() -> Vec<vile.Secret> needs { std.sys.Env } {
+    let out: Vec<vile.Secret> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let name = std.bytes.Bytes.into_str_lossy(entry.key.clone())
+        let value = std.bytes.Bytes.into_str_lossy(entry.value.clone())
+        if sounds_secret(name) && value.trim().len() >= vile.MIN_SECRET_BYTES { out.push(vile.Secret { name, value }) }
+    }
+    out
+}
+
+/// What must stay out of this agent's recordings: its own secrets, and everything with a secret-sounding name.
+pub fn Agent.all_secrets(agent: Agent) -> Vec<vile.Secret> needs { std.sys.Env } {
+    let out = agent.secrets.clone()
+    for one in agent.env {
+        if sounds_secret(one.name) && one.value.trim().len() >= vile.MIN_SECRET_BYTES {
+            out.push(vile.Secret { name: one.name.clone(), value: one.value.clone() })
+        }
+    }
+    out.append_move(secrets_around())
+    out
+}
+
+priv struct Box { root: str, work: str, home: str, tmp: str, run_id: str }
+
+priv fn io_failure(doing: str, problem: std.sys.IoError) -> vile.Error {
+    vile.Error.Io { doing: doing.clone(), path: problem.path.clone(), reason: "${problem.kind}" }
+}
+
+priv fn make_box(root: str) -> Box needs { std.sys.Fs, std.sys.Process } fails { vile.Error } {
+    let made = Box {
+        root: root.clone(), work: std.path.join(root, "work"), home: std.path.join(root, "home")
+        tmp: std.path.join(root, "tmp"), run_id: "vile-${std.sys.Process.pid()}-${std.sync.next_unique_id()}"
+    }
+    for folder in [made.work.clone(), made.home.clone(), made.tmp.clone()] {
+        std.sys.Fs.make_dir_all(folder) catch { problem => fail io_failure("make a folder for the program", problem) }
+    }
+    made
+}
+
+priv fn put(mut vars: Vec<Variable>, name: str, value: str) {
+    for i in 0..vars.len() {
+        if vars[i].name == name {
+            vars[i].value = value.clone()
+            return
+        }
+    }
+    vars.push(Variable { name: name.clone(), value: value.clone() })
+}
+
+priv fn variables(agent: Agent, made: Box) -> Vec<str> needs { std.sys.Env } {
+    let vars: Vec<Variable> = []
+    put(mut vars, "PATH", std.sys.Env.var("PATH") ?? "/usr/bin:/bin")
+    put(mut vars, "TMPDIR", made.tmp)
+    put(mut vars, "NO_BROWSER", "1")
+    put(mut vars, "GIT_TERMINAL_PROMPT", "0")
+    put(mut vars, "VILE_RUN_ID", made.run_id)
+    match agent.home {
+        .Fresh => {
+            put(mut vars, "HOME", made.home)
+            put(mut vars, "LANG", "C.UTF-8")
+        }
+        .Mine => for name in ["HOME", "USER", "LOGNAME", "SHELL", "LANG", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"] {
+            if std.sys.Env.var(name) is .Some(value) { put(mut vars, name, value) }
+        }
+    }
+    for one in agent.env { put(mut vars, one.name, one.value) }
+    for one in agent.secrets { put(mut vars, one.name, one.value) }
+    ["${one.name}=${one.value}" for one in vars]
+}

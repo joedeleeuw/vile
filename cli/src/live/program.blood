@@ -1,0 +1,347 @@
+namespace vile_cli.live
+
+priv const STDERR_LINES: u64 = 100
+priv const STDERR_LINE_BYTES: u64 = 8_192
+priv const SLICE_NS: u64 = 20_000_000
+
+/// How a program left after its input was closed.
+@derive(Eq, Show)
+pub struct Goodbye {
+    /// False when vile had to stop it.
+    pub on_its_own: bool
+    /// The exit status. Negative for a signal.
+    pub status: Option<i32>
+    /// Programs it had started that were still running after it left. vile stops them.
+    pub left_behind: Vec<str>
+    /// The longest time it said nothing while vile was waiting for it.
+    pub longest_silence_ns: u64
+}
+
+/// The program behind a `Program` layer.
+pub service Running {
+    /// The empty folder the program works in. It is gone when the layer ends.
+    fn folder() -> str
+    /// Closes the program's input, waits for it to leave, and says how that went.
+    fn stop() -> Goodbye fails { vile.Error }
+}
+
+priv linear struct Process {
+    child: std.sys.IoChild
+    pid: u32
+    folder: std.test.TempDir
+    watcher: std.sys.SignalWatcher
+    made: Box
+    lines: vile.LineReader
+    heard: std.VecDeque<vile.Heard>
+    errors: vile.LineReader
+    tail: std.VecDeque<str>
+    stdout_open: bool
+    stderr_open: bool
+    status: Option<i32>
+    goodbye: Option<Goodbye>
+    secrets: Vec<vile.Secret>
+    silence_ns: u64
+    leave_ns: u64
+    longest_silence_ns: u64
+}
+
+priv fn exit_number(exit: std.sys.Exit) -> i32 {
+    match exit {
+        .Code { code } => code.to_i32()
+        .Signal { number } => -(number.to_i32())
+        .Unknown => -1
+    }
+}
+
+priv fn start(agent: Agent) -> Process needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { vile.Error } {
+    if agent.sandbox && agent.home is .Mine {
+        fail .Io { doing: "start the program in a sandbox", path: agent.program.clone(), reason: "a sandboxed program cannot use your home folder. Leave out one of the two" }
+    }
+    let secrets = agent.all_secrets()
+    let _ = vile.redact("", secrets.view_of())?
+    let folder = std.test.TempDir.with_prefix("vile-") catch { problem => fail io_failure("make a folder for the program", problem) }
+    let ready = try prepare(agent, folder.path())
+    let (made, command) = match ready {
+        .Ok(pair) => pair
+        .Err(problem) => {
+            folder.close_quiet()
+            fail problem
+        }
+    }
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup]) catch {
+        problem => {
+            folder.close_quiet()
+            fail io_failure("watch for Ctrl-C", problem)
+        }
+    }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options) catch {
+        problem => {
+            let _ = (try std.sys.Signals.close(move watcher)).is_ok()
+            folder.close_quiet()
+            fail io_failure("start ${agent.program}", problem)
+        }
+    }
+    let pid = child.pid()
+    Process {
+        child: move child, pid, folder: move folder, watcher: move watcher, made
+        lines: vile.LineReader.new(), heard: std.VecDeque.new()
+        errors: vile.LineReader.with_limit(STDERR_LINE_BYTES), tail: std.VecDeque.new()
+        stdout_open: true, stderr_open: true, status: .None, goodbye: .None
+        secrets, silence_ns: agent.silence_ns, leave_ns: agent.leave_ns, longest_silence_ns: 0
+    }
+}
+
+priv fn prepare(agent: Agent, root: str) -> (Box, std.sys.Command) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vile.Error } {
+    let made = make_box(root)?
+    let path = if agent.program.contains("/") {
+        real(agent.program)
+    } else {
+        std.sys.which(agent.program, .AllowScripts)
+    }
+    let .Some(found) = path else { fail .Io { doing: "start the program", path: agent.program.clone(), reason: "it was not found" } }
+    let (program, args) = if agent.sandbox { sandboxed(found, agent.args, root)? } else { (found, agent.args.clone()) }
+    (made.clone(), std.sys.Command {
+        program, args, cwd: made.work.clone(), env: .Some(variables(agent, made))
+        stdout: .Capture, stderr: .Capture, timeout_ns: 0
+    })
+}
+
+priv fn keep_error(mut at: Process, heard: vile.Heard) fails { vile.Error } {
+    let text = match heard {
+        .Line { text } | .BadUtf8 { text } => vile.redact(text, at.secrets.view_of())?
+        _ => "(a line over $STDERR_LINE_BYTES bytes)"
+    }
+    if at.tail.len() >= STDERR_LINES { let _ = at.tail.pop_front() }
+    at.tail.push_back(text)
+}
+
+priv fn read_errors(mut at: Process) -> bool fails { vile.Error } {
+    let any = false
+    while at.stderr_open {
+        let bytes = std.bytes.Bytes.new()
+        match try at.child.read_stderr_within(mut bytes, 0) {
+            .Ok(0) => {
+                at.stderr_open = false
+                for heard in at.errors.finish() { keep_error(mut at, heard)? }
+            }
+            .Ok(_) => {
+                any = true
+                for heard in at.errors.push(bytes.view_of()) { keep_error(mut at, heard)? }
+            }
+            .Err(problem) => {
+                if problem.kind is .TimedOut || problem.kind is .WouldBlock { return any }
+                fail io_failure("read the program's standard error", problem)
+            }
+        }
+    }
+    any
+}
+
+priv fn read_output(mut at: Process, wait_ns: u64) -> bool fails { vile.Error } {
+    let any = read_errors(mut at)?
+    if !at.stdout_open { return any }
+    let bytes = std.bytes.Bytes.new()
+    match try at.child.read_stdout_within(mut bytes, wait_ns) {
+        .Ok(0) => {
+            at.stdout_open = false
+            for heard in at.lines.finish() { at.heard.push_back(heard.clone()) }
+        }
+        .Ok(_) => for heard in at.lines.push(bytes.view_of()) { at.heard.push_back(heard.clone()) }
+        .Err(problem) => {
+            if problem.kind is .TimedOut || problem.kind is .WouldBlock { return any }
+            fail io_failure("read the program's output", problem)
+        }
+    }
+    true
+}
+
+priv fn stop_if_asked(at: Process) needs { std.sys.Signals } fails { vile.Error } {
+    let asked = std.sys.Signals.try_recv(at.watcher) catch { problem => fail io_failure("watch for Ctrl-C", problem) }
+    if asked.is_some() { fail .Interrupted }
+}
+
+priv fn send_line(mut at: Process, line: str) needs { std.sys.Clock, std.sys.Signals } fails { vile.Error } {
+    let text = "$line\n"
+    let raw: [u8] = text
+    let sent: u64 = 0
+    let last = std.sys.Clock.now()
+    while sent < raw.len {
+        match try at.child.write_some(raw[sent..]) {
+            .Ok(count) => {
+                sent += count
+                last = std.sys.Clock.now()
+            }
+            .Err(problem) => {
+                if problem.kind is .BrokenPipe { return }
+                if !(problem.kind is .WouldBlock) { fail io_failure("write to the program", problem) }
+                stop_if_asked(at)?
+                if read_output(mut at, SLICE_NS)? { last = std.sys.Clock.now() }
+                if std.sys.Clock.now() - last >= at.silence_ns {
+                    fail .Silent { waiting_for: "the program to read its input", stderr: tail_of(at) }
+                }
+            }
+        }
+    }
+}
+
+priv fn next_heard(mut at: Process) -> vile.Heard needs { std.sys.Clock, std.sys.Signals } fails { vile.Error } {
+    let last = std.sys.Clock.now()
+    while true {
+        stop_if_asked(at)?
+        if at.heard.pop_front() is .Some(heard) { return heard }
+        if !at.stdout_open {
+            wait_for_exit(mut at)?
+            return .Closed { status: at.status }
+        }
+        let heard = read_output(mut at, SLICE_NS)?
+        let now = std.sys.Clock.now()
+        at.longest_silence_ns = std.num.max(at.longest_silence_ns, now - last)
+        if heard { last = now }
+        if now - last >= at.silence_ns && at.heard.is_empty() { return .Silent }
+    }
+    .Silent
+}
+
+priv fn tail_of(at: Process) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..at.tail.len() { if at.tail.get(i) is .Some(line) { out.push(line.to_owned()) } }
+    out
+}
+
+priv fn wait_for_exit(mut at: Process) needs { std.sys.Clock } fails { vile.Error } {
+    let asked = std.sys.Clock.now()
+    while at.status.is_none() {
+        let _ = read_output(mut at, 0)?
+        let left = at.child.wait_within(SLICE_NS) catch { problem => fail io_failure("wait for the program", problem) }
+        if left is .Some(exit) { at.status = .Some(exit_number(exit)) }
+        if std.sys.Clock.now() - asked >= at.leave_ns { break }
+    }
+    while read_output(mut at, 0)? { }
+}
+
+priv struct Seen { pid: u64, command: str }
+
+priv fn still_running(at: Process) -> Vec<Seen> needs { std.sys.Process } fails { vile.Error } {
+    let listed = std.sys.Process.run(std.sys.Command {
+        program: "/bin/ps", args: ["axeww", "-o", "pid=,pgid=,stat=,command="], cwd: "/"
+        env: .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"]), stdout: .Capture, stderr: .Null, timeout_ns: 0
+    }) catch {
+        std.sys.IoError { path, kind } => fail .Io { doing: "list running programs", path, reason: "$kind" }
+        std.sys.Nonzero { .. } => fail .Io { doing: "list running programs", path: "/bin/ps", reason: "it failed" }
+    }
+    let out: Vec<Seen> = []
+    let mark = "VILE_RUN_ID=${at.made.run_id}"
+    for line in listed.stdout.lines() {
+        let words: Vec<str> = [word.clone() for word in line.split(" ") if !word.is_empty()]
+        if words.len() < 4 || words[2].starts_with("Z") || words[0] == "${at.pid}" { continue }
+        if words[1] != "${at.pid}" && !words.contains(mark) { continue }
+        let pid = std.num.parse_u64(words[0]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        out.push(Seen { pid, command: words[3].clone() })
+    }
+    out
+}
+
+priv fn kill(pid: u64) needs { std.sys.Process } fails { vile.Error } {
+    std.sys.Process.kill(pid, 9) catch {
+        std.os.Errno { code } => if code != std.os.ESRCH { fail .Io { doing: "stop a program", path: "$pid", reason: "error $code" } }
+    }
+}
+
+priv fn say_goodbye(mut at: Process) -> Goodbye needs { std.sys.Clock, std.sys.Process } fails { vile.Error } {
+    if at.goodbye is .Some(goodbye) { return goodbye.clone() }
+    at.child.close_stdin()
+    wait_for_exit(mut at)?
+    let on_its_own = at.status.is_some()
+    let asked = std.sys.Clock.now()
+    let left = still_running(at)?
+    while on_its_own && !left.is_empty() && std.sys.Clock.now() - asked < at.leave_ns {
+        std.sys.Clock.sleep(std.time.millis(50))
+        left = still_running(at)?
+    }
+    for one in left { kill(one.pid)? }
+    if !on_its_own {
+        kill(at.pid.to_u64())?
+        wait_for_exit(mut at)?
+    }
+    let goodbye = Goodbye { on_its_own, status: at.status, left_behind: [vile.redact(one.command, at.secrets.view_of())? for one in left], longest_silence_ns: at.longest_silence_ns }
+    at.goodbye = .Some(goodbye.clone())
+    goodbye
+}
+
+priv fn sweep(at: Process) needs { std.sys.Process } fails { vile.Error } {
+    if at.goodbye.is_none() { for one in still_running(at)? { kill(one.pid)? } }
+}
+
+priv fn put_away(move at: Process) needs { std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    let _ = (try sweep(at)).is_ok()
+    let Process { folder, child, watcher, .. } = move at
+    child.abort()
+    folder.close_quiet()
+    let _ = (try std.sys.Signals.close(move watcher)).is_ok()
+}
+
+priv fn open(agent: Agent) -> std.sync.Shared<std.sync.Mutex<Process>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { vile.Error } {
+    std.sync.Shared.new_mutex(start(agent)?)
+}
+
+priv fn let_go(move state: std.sync.Shared<std.sync.Mutex<Process>>) needs { std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    std.sync.Shared.release_mutex_with(move state) { move at => put_away(move at) }
+}
+
+/// Starts a program and talks to it. Provides `vile.Wire`, so `vile.ask` and your own client can use it.
+/// Stops the program at the end, also when a call fails or someone presses Ctrl-C.
+pub layer Program(agent: Agent): vile.Wire, Running needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { vile.Error } {
+    let state: std.sync.Shared<std.sync.Mutex<Process>> = open(agent)?
+    defer let_go(move state)
+    fn send(line: str) fails { vile.Error } {
+        std.sync.Shared.with_mutex(state) { mut at => send_line(mut at, line)? }
+    }
+    fn receive() -> vile.Heard fails { vile.Error } {
+        std.sync.Shared.with_mutex(state) { mut at => next_heard(mut at)? }
+    }
+    fn stderr() -> Vec<str> { std.sync.Shared.with_mutex(state) { mut at => tail_of(at) } }
+    fn folder() -> str { std.sync.Shared.with_mutex(state) { mut at => at.made.work.clone() } }
+    fn stop() -> Goodbye fails { vile.Error } {
+        std.sync.Shared.with_mutex(state) { mut at => say_goodbye(mut at)? }
+    }
+}
+
+/// One finished question to a real program.
+@derive(Eq, Show)
+pub struct Run {
+    pub turn: vile.Turn
+    /// Already cleaned: no secrets, and no names of your folders.
+    pub recording: vile.Recording
+    pub goodbye: Goodbye
+}
+
+/// Starts the program, asks once, stops it, and returns the turn with a clean recording.
+pub fn record(agent: Agent, ask: vile.Ask) -> Run needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { vile.Error } {
+    let secrets = agent.all_secrets()
+    provide { Program(agent) } {
+        let work = Running.folder()
+        let (turn, recording) = vile.record(agent.protocol, work, ask, secrets.view_of())?
+        recording.clean(secrets.view_of(), own_places(work)?.view_of())?
+        Run { turn, recording, goodbye: Running.stop()? }
+    }
+}
+
+/// Names of this computer that do not belong in a recording: your home folder and the host name.
+pub fn places_around() -> Vec<vile.Place> needs { std.sys.Env } fails { vile.Error } {
+    let out: Vec<vile.Place> = []
+    if std.sys.Env.var("HOME") is .Some(home) { out.push(vile.Place { path: home, label: "<HOME>" }) }
+    let host = std.sys.Env.hostname() catch { problem => fail io_failure("read the name of this computer", problem) }
+    let short = if (try host.find(".")) is .Ok(dot) { host.split(".")[0].clone() } else { host.clone() }
+    for name in [host, "$short.local", short] {
+        if name.len() >= vile.MIN_SECRET_BYTES && !name.starts_with("localhost") { out.push(vile.Place { path: name.clone(), label: "<HOST>" }) }
+    }
+    out
+}
+
+priv fn own_places(work: str) -> Vec<vile.Place> needs { std.sys.Env } fails { vile.Error } {
+    let root = std.path.parent(work) catch { NotFound => work.clone() }
+    let out: Vec<vile.Place> = [vile.Place { path: std.path.join(root, "home"), label: "<HOME>" }, vile.Place { path: root, label: "<BOX>" }]
+    out.append_move(places_around()?)
+    out
+}

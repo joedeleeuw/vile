@@ -1,0 +1,102 @@
+namespace vile_cli.live
+
+/// Files and folders in your home folder that a sandboxed program cannot read.
+/// If the program is installed inside one of them, it can read its own install folder.
+pub const HIDDEN: [str; 32] = [
+    ".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker", ".netrc", ".npmrc", ".pypirc", ".git-credentials"
+    ".codex", ".claude", ".claude.json", ".gemini", ".password-store", ".vault-token", ".terraform.d", ".cargo/credentials.toml"
+    ".config/gh", ".config/gcloud", ".config/op", ".config/hub", ".config/opencode", ".config/github-copilot"
+    ".local/share/opencode", ".local/share/keyrings", "Library/Keychains", "Library/Application Support"
+    "Library/Cookies", ".mozilla", ".config/google-chrome", ".config/chromium"
+]
+
+priv fn real(path: str) -> Option<str> needs { std.sys.Fs } { (try std.sys.Fs.resolve(path)).ok() }
+
+priv fn hidden_paths() -> Vec<(str, bool)> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<(str, bool)> = []
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return out }
+    for i in 0..HIDDEN.len {
+        let .Some(path) = real(std.path.join(home, HIDDEN[i])) else { continue }
+        let .Ok(found) = try std.sys.Fs.stat(path) else { continue }
+        out.push((path, found.kind is .Dir))
+    }
+    out
+}
+
+priv fn own_folder(program: str, hidden: Vec<(str, bool)>) -> Option<str> {
+    let folder = std.path.parent(program) catch { NotFound => return .None }
+    for (path, _) in hidden {
+        if folder == path { return .Some(program.clone()) }
+        if folder.starts_with("$path/") { return .Some(folder) }
+    }
+    .None
+}
+
+priv fn quoted(path: str) -> str { "\"${path.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+priv const MAC_SERVICES: [str; 20] = [
+    "com.apple.system.opendirectoryd.libinfo", "com.apple.system.opendirectoryd.membership", "com.apple.system.DirectoryService.libinfo_v1"
+    "com.apple.system.notification_center", "com.apple.system.logger", "com.apple.logd", "com.apple.diagnosticd"
+    "com.apple.TrustEvaluationAgent", "com.apple.trustd", "com.apple.trustd.agent", "com.apple.ocspd", "com.apple.networkd"
+    "com.apple.SystemConfiguration.configd", "com.apple.SystemConfiguration.DNSConfiguration", "com.apple.dnssd.service"
+    "com.apple.bsd.dirhelper", "com.apple.FSEvents", "com.apple.SecurityServer", "com.apple.cfprefsd.daemon", "com.apple.cfprefsd.agent"
+]
+
+priv fn seatbelt(root: str, program: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let services = ["(global-name ${quoted(MAC_SERVICES[i])})" for i in 0..MAC_SERVICES.len]
+    let rules: Vec<str> = [
+        "(version 1)", "(deny default)"
+        "(allow process-fork)", "(allow process-exec*)", "(allow process-info* (target same-sandbox))"
+        "(allow signal (target same-sandbox))", "(allow sysctl-read)", "(allow user-preference-read)"
+        "(allow ipc-posix-shm*)", "(allow ipc-posix-sem*)", "(allow pseudo-tty)", "(allow file-ioctl)"
+        "(allow mach-lookup ${std.text.join(services, " ")})"
+        r#"(allow network-outbound (remote ip) (literal "/private/var/run/mDNSResponder"))"#
+        "(allow network-inbound (local ip))", "(allow network-bind (local ip))", "(allow system-socket)"
+        "(allow network* (subpath ${quoted(root)}))"
+        "(allow file-read*)"
+    ]
+    let hidden = hidden_paths()
+    for (path, _) in hidden { rules.push("(deny file-read* (subpath ${quoted(path)}))") }
+    if own_folder(program, hidden) is .Some(own) { rules.push("(allow file-read* (subpath ${quoted(own)}))") }
+    rules.push("(allow file-write* (subpath ${quoted(root)}))")
+    rules.push(r#"(allow file-write* (literal "/dev/null") (literal "/dev/tty") (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$") (regex #"^/dev/fd/"))"#)
+    std.text.join(rules, "\n")
+}
+
+priv fn add(mut args: Vec<str>, more: [str]) { for i in 0..more.len { args.push(more[i].clone()) } }
+
+priv fn bubblewrap(root: str, program: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let args: Vec<str> = ["--ro-bind", "/", "/"]
+    let hidden = hidden_paths()
+    for (path, folder) in hidden {
+        if folder { add(mut args, ["--tmpfs", path.clone()]) } else { add(mut args, ["--ro-bind", "/dev/null", path.clone()]) }
+    }
+    if own_folder(program, hidden) is .Some(own) { add(mut args, ["--ro-bind", own.clone(), own.clone()]) }
+    add(mut args, ["--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run"])
+    for path in ["/run/current-system", "/run/systemd/resolve", "/run/opengl-driver"] {
+        add(mut args, ["--ro-bind-try", path.clone(), path.clone()])
+    }
+    add(mut args, [
+        "--bind", root.clone(), root.clone(), "--unshare-pid", "--unshare-ipc", "--unshare-uts"
+        "--proc", "/proc", "--new-session", "--die-with-parent", "--"
+    ])
+    args
+}
+
+/// Puts a sandbox around a command. Fails when this system has none that works.
+priv fn sandboxed(program: str, args: Vec<str>, root: str) -> (str, Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { vile.Error } {
+    let doing = "start the program in a sandbox"
+    let inside = real(root) ?? root.clone()
+    let resolved = real(program) ?? program.clone()
+    let start = if own_folder(resolved, hidden_paths()).is_some() { resolved } else { program.clone() }
+    let (tool, around): (str, Vec<str>) = match std.os.target() {
+        .MacOs => ("/usr/bin/sandbox-exec", ["-p", seatbelt(inside, start)])
+        .Linux => (std.sys.which("bwrap", .BinaryOnly) ?? "", bubblewrap(inside, start))
+        other => fail .Io { doing, path: program.clone(), reason: "there is no sandbox for $other" }
+    }
+    if tool.is_empty() { fail .Io { doing, path: "bwrap", reason: "it is not installed. On Debian and Ubuntu the package is bubblewrap" } }
+    around.push(start)
+    around.append_move(args.clone())
+    (tool, around)
+}

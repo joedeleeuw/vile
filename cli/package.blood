@@ -1,0 +1,8 @@
+Package {
+    name: "vile_cli"
+    version: "0.2.0"
+    entry: "vile_cli.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    ffi: Ffi {}
+    deps: [Dep { name: "vile", caps: [] }]
+}

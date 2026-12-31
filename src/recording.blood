@@ -1,0 +1,226 @@
+namespace vile
+
+/// The recording file format this version writes and reads.
+pub const RECORDING_FORMAT: u32 = 2
+
+/// What the agent's working folder is called inside a recording.
+pub const WORK: str = "<WORK>"
+
+/// One line, and who sent it.
+@derive(Eq, Show, std.Json)
+pub struct Step {
+    pub from: Side
+    pub line: str
+}
+
+/// A saved conversation between an app and an agent.
+@derive(Eq, Show, std.Json)
+pub struct Recording {
+    pub format: u32 = RECORDING_FORMAT
+    pub protocol: Protocol
+    /// The question `vile.record` asked. `None` when another app did the talking.
+    pub ask: Option<Ask> = .None
+    pub steps: Vec<Step>
+}
+
+/// Reads a recording from the text of its file.
+pub fn Recording.parse(text: str) -> Recording fails { Error } {
+    check_format(text)?
+    std.json.decode<Recording>(text) catch {
+        bad => fail .BadRecording { detail: std.json.Bad.format_in(bad, text) }
+    }
+}
+
+priv fn check_format(text: str) fails { Error } {
+    let .Some(value) = parse_json(text) else { fail .BadRecording { detail: "it is not JSON" } }
+    let format = number_at(value, "format")
+    if format != .Some(RECORDING_FORMAT.to_u64()) {
+        let found = match format { .Some(number) => "$number", .None => "missing" }
+        fail .BadRecording { detail: "its format is $found and this version of vile reads format $RECORDING_FORMAT. Record it again" }
+    }
+}
+
+/// The text to save. The same recording always gives the same text.
+pub fn Recording.to_text(recording: Recording) -> str { pretty(std.json.encode(recording)) }
+
+priv fn pretty(json: str) -> str {
+    let text = std.json.format_pretty(json) catch { std.json.Bad { .. } => json }
+    "$text\n"
+}
+
+/// Takes out secrets and real folder names. Fails, and must not be saved, if a secret is still there.
+pub fn Recording.clean(mut recording: Recording, secrets: [Secret], places: [Place]) fails { Error } {
+    let wanted = needles(secrets)?
+    clean_steps(mut recording.steps, wanted.view_of(), places)
+    if recording.ask is .Some(ask) {
+        let prompt = hide_places(cover(ask.prompt, find_spans(ask.prompt, wanted.view_of())), place_names(places).view_of())
+        recording.ask = .Some(Ask { prompt, ..ask })
+    }
+    for leak in recording.leaks(secrets)? { fail .Leak { name: leak.name.clone(), step: leak.step } }
+}
+
+/// Looks for `secrets` and for anything shaped like a well-known key.
+pub fn Recording.leaks(recording: Recording, secrets: [Secret]) -> Vec<Leak> fails { Error } {
+    leaks_in(recording.steps.view_of(), needles(secrets)?.view_of())
+}
+
+/// Plays the agent's side of a recording, one app line at a time.
+pub struct Player {
+    priv steps: Vec<Step>
+    priv at: u64 = 0
+    priv cwd: str = "/work"
+    priv ids: Map<str, str>
+}
+
+pub fn Player.open(recording: Recording) -> Player {
+    Player { steps: recording.steps.clone(), ids: Map.new() }
+}
+
+/// Lines of the recording that have not been played yet.
+pub fn Player.left(player: Player) -> u64 { player.steps.len() - player.at }
+
+/// What the agent says before the app says anything.
+pub fn Player.start(mut player: Player) -> Vec<str> { player.speak() }
+
+/// Takes the app's next line and returns the agent's lines up to the app's next turn.
+/// Fails with `Mismatch` when the app says something the recording does not have.
+pub fn Player.hear(mut player: Player, line: str) -> Vec<str> fails { Error } {
+    let got = parse_json(line) ?? .Str { value: line.clone() }
+    let folder = text_at(field(got, "params"), "cwd")
+    if !folder.is_empty() { player.cwd = folder }
+    let end = player.at
+    while end < player.steps.len() && player.steps[end].from is .App { end += 1 }
+    if end == player.at {
+        fail .Mismatch { step: player.at, path: "$", recorded: "nothing more from the app", got: line.clone() }
+    }
+    let first: Option<Difference> = .None
+    for i in player.at..end {
+        let recorded = parse_json(player.steps[i].line) ?? .Str { value: player.steps[i].line.clone() }
+        let difference = compare_lines(recorded, got, player.cwd)
+        if difference.is_none() {
+            let step = player.steps[i].clone()
+            for back in 0..(i - player.at) { player.steps[i - back] = player.steps[i - back - 1].clone() }
+            player.steps[player.at] = step
+            if !(field(got, "method") is .Null) { player.ids.insert("${field(recorded, "id")}", "${field(got, "id")}") }
+            player.at += 1
+            return player.speak()
+        }
+        if first.is_none() { first = difference }
+    }
+    let .Some(Difference { path, recorded, got: said }) = first else { return [] }
+    fail .Mismatch { step: player.at, path, recorded, got: said }
+}
+
+priv fn Player.speak(mut player: Player) -> Vec<str> {
+    let out: Vec<str> = []
+    while player.at < player.steps.len() && player.steps[player.at].from is .Agent {
+        let line = player.steps[player.at].line.replace(WORK, json_inner(player.cwd))
+        out.push(with_id(line, player.ids))
+        player.at += 1
+    }
+    out
+}
+
+priv fn with_id(line: str, ids: Map<str, str>) -> str {
+    let .Some(value) = parse_json(line) else { return line.clone() }
+    let .Object { keys, values } = value else { return line.clone() }
+    if !(field(value, "method") is .Null) { return line.clone() }
+    let recorded = "${field(value, "id")}"
+    let .Some(id) = ids.lookup(recorded) else { return line.clone() }
+    if id == recorded { return line.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        out.push(keys[i], if keys[i] == "id" { parse_json(id) ?? .Null } else { values[i].clone() })
+    }
+    "${std.json.ObjectBuilder.finish(move out)}"
+}
+
+@derive(Eq)
+priv struct Difference { path: str, recorded: str, got: str }
+
+priv fn compare_lines(recorded: std.json.Value, got: std.json.Value, cwd: str) -> Option<Difference> {
+    let request = !(field(got, "method") is .Null)
+    let opening = text_at(got, "method") == "initialize"
+    compare(recorded, got, Comparing { path: "$", cwd: cwd.clone(), any_id: request, any_client: opening })
+}
+
+priv struct Comparing { path: str, cwd: str, any_id: bool, any_client: bool }
+
+priv fn differs(at: Comparing, recorded: std.json.Value, got: std.json.Value) -> Option<Difference> {
+    .Some(Difference { path: at.path.clone(), recorded: "$recorded", got: "$got" })
+}
+
+priv fn compare(recorded: std.json.Value, got: std.json.Value, at: Comparing) -> Option<Difference> {
+    match (recorded, got) {
+        (.Null, .Null) => .None
+        (.Bool { value: a }, .Bool { value: b }) => if a == b { .None } else { differs(at, recorded, got) }
+        (.Number { value: a }, .Number { value: b }) => if a.text == b.text { .None } else { differs(at, recorded, got) }
+        (.Str { value: a }, _) if next_gap(a).is_some() && !(got is .Object { .. } || got is .List { .. }) => {
+            let said = if got is .Str { value } { value.clone() } else { "$got" }
+            if fits_gaps(a, said.replace(at.cwd, WORK)) { .None } else { differs(at, recorded, got) }
+        }
+        (.Str { value: a }, .Str { value: b }) => {
+            if a == b || a == b.replace(at.cwd, WORK) { .None } else { differs(at, recorded, got) }
+        }
+        (.List { items: a }, .List { items: b }) => {
+            if a.len() != b.len() { return differs(at, recorded, got) }
+            for i in 0..a.len() {
+                let found = compare(a[i], b[i], Comparing { path: "${at.path}[$i]", cwd: at.cwd.clone(), any_id: false, any_client: false })
+                if found.is_some() { return found }
+            }
+            .None
+        }
+        (.Object { .. }, .Object { .. }) => compare_objects(recorded, got, at)
+        _ => differs(at, recorded, got)
+    }
+}
+
+priv fn compare_objects(recorded: std.json.Value, got: std.json.Value, at: Comparing) -> Option<Difference> {
+    let .Object { keys: a, values } = recorded else { return .None }
+    let .Object { keys: b, .. } = got else { return .None }
+    for i in 0..a.len() {
+        if skips(at, a[i]) { continue }
+        let path = "${at.path}.${a[i]}"
+        let there = got.get(a[i]) catch { NotFound => return .Some(Difference { path, recorded: "${values[i]}", got: "nothing" }) }
+        let inside = at.any_client && a[i] == "params"
+        let found = compare(values[i], there, Comparing { path, cwd: at.cwd.clone(), any_id: false, any_client: inside })
+        if found.is_some() { return found }
+    }
+    for i in 0..b.len() {
+        if skips(at, b[i]) || (try recorded.get(b[i])).is_ok() { continue }
+        return .Some(Difference { path: "${at.path}.${b[i]}", recorded: "nothing", got: "${field(got, b[i])}" })
+    }
+    .None
+}
+
+priv fn skips(at: Comparing, key: str) -> bool {
+    (at.any_id && key == "id") || (at.any_client && at.path == "$.params" && (key == "clientInfo" || key == "info"))
+}
+
+priv fn next_gap(text: str) -> Option<(u64, u64)> {
+    let first: Option<(u64, u64)> = .None
+    if (try text.find("<REDACTED:")) is .Ok(at) {
+        if (try text.find_from(">", at)) is .Ok(close) { first = .Some((at, close + 1)) }
+    }
+    for i in 0..HIDDEN_PLACES.len {
+        let at = text.find(HIDDEN_PLACES[i]) catch { NotFound => continue }
+        let sooner = match first { .Some((found, _)) => at < found, .None => true }
+        if sooner { first = .Some((at, at + HIDDEN_PLACES[i].len())) }
+    }
+    first
+}
+
+priv fn fits_gaps(recorded: str, said: str) -> bool {
+    let from: u64 = 0
+    let rest = recorded.clone()
+    let anchored = true
+    while next_gap(rest) is .Some((gap, after)) {
+        let literal = cut(rest, 0, gap)
+        let start = said.find_from(literal, from) catch { NotFound => return false }
+        if anchored && start != from { return false }
+        from = start + literal.len()
+        anchored = false
+        rest = cut(rest, after, rest.len())
+    }
+    said.len() >= from + rest.len() && said.ends_with(rest)
+}

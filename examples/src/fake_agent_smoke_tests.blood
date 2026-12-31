@@ -1,0 +1,15 @@
+namespace vile_examples
+
+test "the agent leaves the files alone when it is told no" {
+    let agent = vile.FakeAgent.new(.AcpV1, [[
+        vile.Beat.AskPermission {
+            title: "Delete old files", options: ["allow_once", "reject_once"]
+            allowed: [vile.Beat.Say { text: "Deleted." }], refused: [vile.Beat.Say { text: "Left alone." }]
+        }
+    ]])
+    provide { vile.Wire.Fake(agent) } {
+        let turn = vile.ask(.AcpV1, "/work", vile.Ask { prompt: "Clean up", answer: .Reject })?
+        assert turn.text == "Left alone."
+        assert turn.permissions[0].title == "Delete old files"
+    }
+}

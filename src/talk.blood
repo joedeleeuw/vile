@@ -1,0 +1,442 @@
+namespace vile
+
+priv const CLIENT: str = r#"{"name":"vile","version":"0.2.0"}"#
+
+@derive(Copy)
+priv enum Stage { Opening, Starting, Talking, Over }
+
+priv struct Said { id: str, thought: bool, text: str }
+
+priv struct Talk {
+    protocol: Protocol
+    cwd: str
+    ask: Ask
+    stage: Stage = .Opening
+    session: str = ""
+    turn_id: str = ""
+    next_id: u64 = 1
+    waiting: u64 = 0
+    open_ids: Set<str>
+    closed_ids: Set<str>
+    heard: u64 = 0
+    updates: u64 = 0
+    active: bool = false
+    cancel_due: bool = false
+    said: Vec<Said> = []
+    broken_off: bool = false
+    stop: Stop = .Done
+    tools: Vec<ToolCall> = []
+    permissions: Vec<Permission> = []
+    refused: Vec<str> = []
+    problems: Vec<str> = []
+    cancel_sent: bool = false
+}
+
+priv fn open_talk(protocol: Protocol, cwd: str, ask: Ask) -> Talk {
+    Talk { protocol, cwd: cwd.clone(), ask: ask.clone(), open_ids: Set.new(), closed_ids: Set.new() }
+}
+
+priv fn waiting_for(talk: Talk) -> str {
+    match talk.stage {
+        .Opening => "the reply to initialize"
+        .Starting => "a session"
+        .Talking | .Over => "the end of the turn"
+    }
+}
+
+priv fn send_request(mut talk: Talk, method: str, params: str) -> str {
+    let id = talk.next_id
+    talk.next_id += 1
+    let _ = talk.open_ids.insert("$id")
+    if talk.protocol is .Codex { return fill(r#"{"id":@,"method":"@","params":@}"#, ["$id", method.clone(), params.clone()]) }
+    fill(r#"{"jsonrpc":"2.0","id":@,"method":"@","params":@}"#, ["$id", method.clone(), params.clone()])
+}
+
+priv fn reply(protocol: Protocol, id: str, result: str) -> str {
+    if protocol is .Codex { return fill(r#"{"id":@,"result":@}"#, [id.clone(), result.clone()]) }
+    fill(r#"{"jsonrpc":"2.0","id":@,"result":@}"#, [id.clone(), result.clone()])
+}
+
+priv fn reply_error(protocol: Protocol, id: str, code: i64, message: str) -> str {
+    let error = fill(r#"{"code":@,"message":@}"#, ["$code", json_text(message)])
+    if protocol is .Codex { return fill(r#"{"id":@,"error":@}"#, [id.clone(), error]) }
+    fill(r#"{"jsonrpc":"2.0","id":@,"error":@}"#, [id.clone(), error])
+}
+
+priv fn hello(mut talk: Talk) -> Vec<str> {
+    let params = match talk.protocol {
+        .AcpV1 => fill(r#"{"protocolVersion":1,"clientInfo":@,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}"#, [CLIENT])
+        .AcpV2 => fill(r#"{"protocolVersion":2,"info":@,"capabilities":{}}"#, [CLIENT])
+        .Codex => fill(r#"{"clientInfo":@}"#, [CLIENT])
+    }
+    talk.waiting = talk.next_id
+    [send_request(mut talk, "initialize", params)]
+}
+
+priv fn start_session(mut talk: Talk) -> Vec<str> {
+    talk.stage = .Starting
+    talk.waiting = talk.next_id
+    let cwd = json_text(talk.cwd)
+    match talk.protocol {
+        .AcpV1 | .AcpV2 => [send_request(mut talk, "session/new", fill(r#"{"cwd":@,"mcpServers":[]}"#, [cwd]))]
+        .Codex => [
+            r#"{"method":"initialized","params":{}}"#
+            send_request(mut talk, "thread/start", fill(r#"{"cwd":@,"approvalPolicy":"untrusted"}"#, [cwd]))
+        ]
+    }
+}
+
+priv fn send_prompt(mut talk: Talk) -> Vec<str> {
+    talk.stage = .Talking
+    talk.waiting = talk.next_id
+    let values = [json_text(talk.session), json_text(talk.ask.prompt)]
+    match talk.protocol {
+        .AcpV1 | .AcpV2 => [send_request(mut talk, "session/prompt", fill(r#"{"sessionId":@,"prompt":[{"type":"text","text":@}]}"#, values))]
+        .Codex => [send_request(mut talk, "turn/start", fill(r#"{"threadId":@,"input":[{"type":"text","text":@}]}"#, values))]
+    }
+}
+
+priv fn cancel(mut talk: Talk) -> Vec<str> {
+    if talk.cancel_sent { return [] }
+    if talk.protocol is .Codex {
+        if talk.turn_id.is_empty() {
+            talk.cancel_due = true
+            return []
+        }
+        talk.cancel_sent = true
+        let params = fill(r#"{"threadId":@,"turnId":@}"#, [json_text(talk.session), json_text(talk.turn_id)])
+        return [send_request(mut talk, "turn/interrupt", params)]
+    }
+    talk.cancel_sent = true
+    [fill(r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":@}}"#, [json_text(talk.session)])]
+}
+
+priv fn cancel_after_update(mut talk: Talk, tool: bool) -> Vec<str> {
+    talk.updates += 1
+    let due = match talk.ask.cancel {
+        .Never | .Permission => talk.cancel_due
+        .FirstUpdate => true
+        .Updates { count } => talk.updates >= count
+        .ToolCall => tool || talk.cancel_due
+    }
+    if due { cancel(mut talk) } else { [] }
+}
+
+priv fn stop_of(reason: str) -> Stop {
+    if reason == "end_turn" || reason == "completed" { return .Done }
+    if reason == "cancelled" || reason == "interrupted" { return .Cancelled }
+    .Other { reason: reason.clone() }
+}
+
+priv fn trouble_of(code: i64) -> Trouble {
+    if code == -32000 { return .SignIn }
+    if code == -32003 || code == -32004 { return .Limit }
+    .Other
+}
+
+priv fn codex_trouble(info: std.json.Value) -> Trouble {
+    let name = text_of(info)
+    if name == "unauthorized" { return .SignIn }
+    if name.ends_with("LimitExceeded") || name == "usageLimitExceeded" || name == "serverOverloaded" { return .Limit }
+    for key in ["httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected", "responseTooManyFailedAttempts"] {
+        if number_at(field(info, key), "httpStatusCode") is .Some(status) {
+            if status == 401 { return .SignIn }
+            if status == 429 { return .Limit }
+        }
+    }
+    .Other
+}
+
+priv fn finish(mut talk: Talk, move stop: Stop) -> Vec<str> {
+    talk.stop = stop
+    talk.stage = .Over
+    []
+}
+
+priv fn end_turn(mut talk: Talk, reason: str) -> Vec<str> {
+    if reason.is_empty() {
+        if !(talk.protocol is .AcpV2) { talk.problems.push("line ${talk.heard}: the turn ended without a stop reason") }
+        return finish(mut talk, .Done)
+    }
+    finish(mut talk, stop_of(reason))
+}
+
+priv fn answered(mut talk: Talk, id: str) -> bool {
+    if talk.open_ids.remove(id) {
+        let _ = talk.closed_ids.insert(id.clone())
+        return true
+    }
+    let why = if talk.closed_ids.contains(id) { "a second reply to request" } else { "a reply to a request that was never sent:" }
+    talk.problems.push("line ${talk.heard}: $why $id")
+    false
+}
+
+priv fn hear_result(mut talk: Talk, id: str, result: std.json.Value) -> Vec<str> fails { Error } {
+    if !answered(mut talk, id) || id != "${talk.waiting}" { return [] }
+    match talk.stage {
+        .Opening => start_session(mut talk)
+        .Starting => {
+            talk.session = if talk.protocol is .Codex { text_at(field(result, "thread"), "id") } else { text_at(result, "sessionId") }
+            if talk.session.is_empty() { fail .Protocol { detail: "the agent opened a session without giving its id" } }
+            send_prompt(mut talk)
+        }
+        .Talking => match talk.protocol {
+            .AcpV1 => end_turn(mut talk, text_at(result, "stopReason"))
+            .AcpV2 => []
+            .Codex => {
+                talk.turn_id = text_at(field(result, "turn"), "id")
+                if talk.cancel_due { cancel(mut talk) } else { [] }
+            }
+        }
+        .Over => []
+    }
+}
+
+priv fn picked(option: str) -> (str, Reply) {
+    (fill(r#"{"outcome":{"outcome":"selected","optionId":@}}"#, [json_text(option)]), .Picked { option: option.clone() })
+}
+
+priv fn option_of_kind(options: std.json.Value, kinds: [str]) -> Option<str> {
+    let .List { items } = options else { return .None }
+    for k in 0..kinds.len {
+        for i in 0..items.len() {
+            if text_at(items[i], "kind") == kinds[k] { return .Some(text_at(items[i], "optionId")) }
+        }
+    }
+    .None
+}
+
+priv fn acp_reply(answer: Answer, options: std.json.Value) -> (str, Reply) {
+    let kinds: Vec<str> = match answer {
+        .Allow => ["allow_once", "allow_always"]
+        .Reject => ["reject_once", "reject_always"]
+        .Unoffered => return picked("vile_never_offered")
+        .Cancel | .Error => []
+    }
+    if option_of_kind(options, kinds.view_of()) is .Some(option) { return picked(option) }
+    (r#"{"outcome":{"outcome":"cancelled"}}"#, .Cancelled)
+}
+
+priv fn codex_reply(answer: Answer, method: str, params: std.json.Value) -> (str, Reply) {
+    if method == "item/permissions/requestApproval" {
+        if answer is .Allow {
+            return (fill(r#"{"permissions":@}"#, ["${field(params, "permissions")}"]), .Picked { option: "accept" })
+        }
+        return (r#"{"permissions":{}}"#, .Picked { option: "decline" })
+    }
+    let word = match answer {
+        .Allow => "accept"
+        .Reject => "decline"
+        .Unoffered => "vile_never_offered"
+        .Cancel | .Error => "cancel"
+    }
+    let given: Reply = if answer is .Cancel { .Cancelled } else { .Picked { option: word.clone() } }
+    (fill(r#"{"decision":@}"#, [json_text(word)]), given)
+}
+
+priv fn is_permission(method: str) -> bool {
+    method == "session/request_permission"
+        || method == "item/commandExecution/requestApproval"
+        || method == "item/fileChange/requestApproval"
+        || method == "item/permissions/requestApproval"
+}
+
+priv fn hear_permission(mut talk: Talk, id: str, method: str, params: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = if talk.ask.cancel is .Permission { cancel(mut talk) } else { [] }
+    let answer = if talk.cancel_sent { Answer.Cancel } else { talk.ask.answer }
+    let title = first_filled([
+        text_at(params, "title")
+        text_at(field(params, "toolCall"), "title")
+        text_at(params, "command")
+        text_at(params, "reason")
+        method.clone()
+    ])
+    if answer is .Error {
+        out.push(reply_error(talk.protocol, id, -32603, "vile was told to answer with an error"))
+        talk.permissions.push(Permission { title, reply: .Error })
+        return out
+    }
+    let (result, given) = if talk.protocol is .Codex { codex_reply(answer, method, params) } else { acp_reply(answer, field(params, "options")) }
+    if answer is .Reject && given is .Cancelled { out.append_move(cancel(mut talk)) }
+    out.push(reply(talk.protocol, id, result))
+    talk.permissions.push(Permission { title, reply: given })
+    out
+}
+
+priv fn hear_request(mut talk: Talk, id: str, method: str, params: std.json.Value) -> Vec<str> {
+    if is_permission(method) { return hear_permission(mut talk, id, method, params) }
+    talk.refused.push(method.clone())
+    if method.starts_with("fs/") || method.starts_with("terminal/") {
+        talk.problems.push("line ${talk.heard}: the agent called $method, which the app said it does not offer")
+    }
+    [reply_error(talk.protocol, id, -32601, "vile does not offer $method")]
+}
+
+priv fn say(mut talk: Talk, id: str, thought: bool, text: str) {
+    let new = talk.broken_off && id.is_empty()
+    talk.broken_off = false
+    for back in 1..=talk.said.len() {
+        let i = talk.said.len() - back
+        if talk.said[i].thought != thought { continue }
+        if new || talk.said[i].id != id { break }
+        talk.said[i].text.push(text)
+        return
+    }
+    talk.said.push(Said { id: id.clone(), thought, text: text.clone() })
+}
+
+priv fn say_whole(mut talk: Talk, id: str, thought: bool, text: str) {
+    for i in 0..talk.said.len() {
+        if talk.said[i].id == id && talk.said[i].thought == thought {
+            talk.said[i].text = text.clone()
+            return
+        }
+    }
+    talk.said.push(Said { id: id.clone(), thought, text: text.clone() })
+}
+
+priv fn use_tool(mut talk: Talk, move call: ToolCall) {
+    talk.broken_off = true
+    for i in 0..talk.tools.len() {
+        if talk.tools[i].id != call.id { continue }
+        let before = talk.tools[i].clone()
+        talk.tools[i] = ToolCall {
+            id: before.id.clone()
+            title: first_filled([call.title, before.title])
+            kind: first_filled([call.kind, before.kind])
+            status: first_filled([call.status, before.status])
+            input: first_filled([call.input, before.input])
+        }
+        return
+    }
+    talk.tools.push(call)
+}
+
+priv fn blocks_text(content: std.json.Value) -> str {
+    let .List { items } = content else { return text_at(content, "text") }
+    let out = ""
+    for i in 0..items.len() { out.push(text_at(items[i], "text")) }
+    out
+}
+
+priv fn hear_acp_update(mut talk: Talk, params: std.json.Value) -> Vec<str> {
+    if text_at(params, "sessionId") != talk.session { return [] }
+    let update = field(params, "update")
+    let kind = text_at(update, "sessionUpdate")
+    let message = text_at(update, "messageId")
+    if kind == "agent_message_chunk" || kind == "agent_thought_chunk" {
+        say(mut talk, message, kind == "agent_thought_chunk", text_at(field(update, "content"), "text"))
+    } else if kind == "agent_message" || kind == "agent_thought" {
+        say_whole(mut talk, message, kind == "agent_thought", blocks_text(field(update, "content")))
+    } else if kind == "tool_call" || kind == "tool_call_update" {
+        use_tool(mut talk, ToolCall {
+            id: text_at(update, "toolCallId")
+            title: text_at(update, "title")
+            kind: text_at(update, "kind")
+            status: text_at(update, "status")
+            input: json_or_empty(field(update, "rawInput"))
+        })
+        return cancel_after_update(mut talk, true)
+    } else if kind == "state_update" {
+        let state = text_at(update, "state")
+        if state == "running" || state == "requires_action" { talk.active = true }
+        if state == "idle" && talk.active && talk.stage is .Talking { return end_turn(mut talk, text_at(update, "stopReason")) }
+        return []
+    }
+    cancel_after_update(mut talk, false)
+}
+
+priv fn codex_tool(item: std.json.Value) -> Option<ToolCall> {
+    let kind = text_at(item, "type")
+    let (title, sort, input) = if kind == "commandExecution" {
+        (text_at(item, "command"), "execute", "")
+    } else if kind == "fileChange" {
+        ("change files", "edit", json_or_empty(field(item, "changes")))
+    } else if kind == "mcpToolCall" {
+        ("${text_at(item, "server")}.${text_at(item, "tool")}", "other", json_or_empty(field(item, "arguments")))
+    } else if kind == "dynamicToolCall" {
+        (text_at(item, "tool"), "other", json_or_empty(field(item, "arguments")))
+    } else if kind == "webSearch" {
+        (text_at(item, "query"), "fetch", "")
+    } else {
+        return .None
+    }
+    .Some(ToolCall { id: text_at(item, "id"), title, kind: sort, status: text_at(item, "status"), input })
+}
+
+priv fn hear_codex_notice(mut talk: Talk, method: str, params: std.json.Value) -> Vec<str> {
+    if text_at(params, "threadId") != talk.session { return [] }
+    if method == "item/agentMessage/delta" {
+        say(mut talk, text_at(params, "itemId"), false, text_at(params, "delta"))
+    } else if method == "item/reasoning/summaryTextDelta" || method == "item/reasoning/textDelta" {
+        say(mut talk, text_at(params, "itemId"), true, text_at(params, "delta"))
+    } else if method == "item/started" || method == "item/completed" {
+        let item = field(params, "item")
+        if codex_tool(item) is .Some(call) {
+            use_tool(mut talk, call)
+            return cancel_after_update(mut talk, true)
+        }
+        if method == "item/completed" && text_at(item, "type") == "agentMessage" {
+            say_whole(mut talk, text_at(item, "id"), false, text_at(item, "text"))
+        }
+        return []
+    } else if method == "turn/started" {
+        talk.turn_id = text_at(field(params, "turn"), "id")
+        return if talk.cancel_due { cancel(mut talk) } else { [] }
+    } else if method == "turn/completed" {
+        let turn = field(params, "turn")
+        let error = field(turn, "error")
+        if text_at(turn, "status") == "failed" {
+            return finish(mut talk, .Failed { trouble: codex_trouble(field(error, "codexErrorInfo")), message: text_at(error, "message") })
+        }
+        return end_turn(mut talk, text_at(turn, "status"))
+    } else {
+        return []
+    }
+    cancel_after_update(mut talk, false)
+}
+
+priv fn hear(mut talk: Talk, line: str) -> Vec<str> fails { Error } {
+    let message = match (try read_message(talk.protocol, line)) {
+        .Ok(found) => found
+        .Err(NotAMessage { why }) => {
+            talk.problems.push("line ${talk.heard}: not a message, because $why")
+            return []
+        }
+    }
+    match message {
+        .Request { id, method, params } => hear_request(mut talk, id, method, params)
+        .Notice { method, params } => match talk.protocol {
+            .AcpV1 | .AcpV2 => if method == "session/update" { hear_acp_update(mut talk, params) } else { [] }
+            .Codex => hear_codex_notice(mut talk, method, params)
+        }
+        .Result { id, result } => hear_result(mut talk, id, result)?
+        .Failure { id, code, message: text, .. } => {
+            if !answered(mut talk, id) || id != "${talk.waiting}" { return [] }
+            finish(mut talk, .Failed { trouble: trouble_of(code), message: text })
+        }
+    }
+}
+
+priv fn spoken(said: Vec<Said>, thought: bool) -> str {
+    let out = ""
+    for i in 0..said.len() {
+        if said[i].thought != thought || said[i].text.is_empty() { continue }
+        if !out.is_empty() && !out.ends_with("\n") { out.push("\n\n") }
+        out.push(said[i].text)
+    }
+    out
+}
+
+priv fn turn_of(talk: Talk) -> Turn {
+    Turn {
+        stop: talk.stop.clone()
+        text: spoken(talk.said, false)
+        thought: spoken(talk.said, true)
+        tools: talk.tools.clone()
+        permissions: talk.permissions.clone()
+        refused: talk.refused.clone()
+        problems: talk.problems.clone()
+        cancel_sent: talk.cancel_sent
+    }
+}

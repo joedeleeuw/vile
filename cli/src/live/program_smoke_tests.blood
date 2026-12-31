@@ -1,0 +1,188 @@
+namespace vile_cli.live
+
+priv const HELLO: str = r#"
+say() { printf '%s\n' "$1"; }
+read a; say '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+read b; say '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}'
+read c
+text() { say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"'"$1"'"}}}}'; }
+bye() { say '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'; }
+"#
+
+priv const PLANTED: str = "Pl4nted-K3y-v4lue"
+
+priv fn shell(script: str) -> Agent {
+    Agent { program: "sh", args: ["-c", "$HELLO$script"], secrets: [vile.Secret { name: "MY_KEY", value: PLANTED }] }
+}
+
+priv fn hello_ask() -> vile.Ask { vile.Ask { prompt: "hi" } }
+
+/// Your environment, with another home folder.
+priv layer OtherHome(home: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> std.Option<str> { if name == "HOME" { .Some(home.clone()) } else { std.sys.Env.var(name) } }
+    ..
+}
+
+/// This computer without a working `ps`.
+priv layer NoPs: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "/bin/ps" { fail std.sys.IoError { kind: .NotFound, path: cmd.program.clone() } }
+        std.sys.Process.run_status(cmd)?
+    }
+    ..
+}
+
+priv fn host_shell(script: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = std.sys.Process.run(std.sys.Command {
+        program: "/bin/sh", args: ["-c", script.clone()], cwd: "/", stdout: .Null, stderr: .Null, timeout_ns: 0
+    })?
+}
+
+priv fn drop_keychain(path: str) needs { std.sys.Process } {
+    if std.os.target() is .MacOs { let _: Option<()> = try host_shell("security delete-keychain '$path'") }
+}
+
+priv fn alive(pid: str) -> bool needs { std.sys.Process } {
+    let run: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command {
+        program: "/bin/ps", args: ["-o", "stat=", "-p", pid.clone()], cwd: "/", env: .Some(["PATH=/usr/bin:/bin"])
+        stdout: .Capture, stderr: .Null, timeout_ns: 0
+    })
+    run is .Some(found) && !found.stdout.trim().is_empty() && !found.stdout.trim().starts_with("Z")
+}
+
+test "a real program is recorded without its key, its folders or your environment" {
+    provide { std.sys.Host } {
+        let run = record(shell(r#"text "key $MY_KEY in $PWD, home $HOME, user ${USER:-none} on $(uname -n)"; bye; read d"#), hello_ask())?
+        assert run.turn.text.contains("key $PLANTED in /") && run.turn.text.contains("user none on ")
+        assert run.goodbye.on_its_own && run.goodbye.status == .Some(1) && run.goodbye.left_behind.is_empty()
+        let saved = run.recording.to_text()
+        assert saved.contains("key <REDACTED:MY_KEY> in <WORK>, home <HOME>, user none on ")
+        let host = std.sys.Env.hostname()?
+        assert host.len() < vile.MIN_SECRET_BYTES || !saved.contains(host)
+        assert !saved.contains(PLANTED)
+        assert vile.replay(run.recording)?.stop == .Done
+    }
+}
+
+test "a crash gives its status and its last words, without the key" {
+    provide { std.sys.Host } {
+        let left = try record(shell(r#"echo "bad key $MY_KEY" >&2; exit 7"#), hello_ask())
+        assert left is .Err(.Exited { status: .Some(7), stderr, .. }) && stderr == ["bad key <REDACTED:MY_KEY>"]
+        assert (try record(shell(r#"kill -9 $$"#), hello_ask())) is .Err(.Exited { status: .Some(-9), .. })
+        assert (try record(Agent { program: "no-such-agent-here" }, hello_ask())) is .Err(.Io { path: "no-such-agent-here", .. })
+        assert (try record(Agent { secrets: [vile.Secret { name: "PIN", value: "12" }], ..shell("bye") }, hello_ask())) is .Err(.ShortSecret { .. })
+    }
+}
+
+test "an agent that hangs is given up on and stopped" {
+    provide { std.sys.Host } {
+        let quiet = Agent { silence_ns: 400_000_000, ..shell(r#"echo "$$" >&2; exec sleep 600"#) }
+        let given_up = try record(quiet, hello_ask())
+        assert given_up is .Err(.Silent { .. })
+        if given_up is .Err(.Silent { stderr, .. }) { assert !alive(stderr[0]) }
+        let deaf = Agent { program: "sh", args: ["-c", "exec sleep 600"], silence_ns: 400_000_000 }
+        let long = vile.Ask { prompt: std.text.join(["a long question " for _ in 0..20_000], "") }
+        assert (try record(deaf, long)) is .Err(.Silent { .. })
+        provide { Program(deaf) } {
+            let sent = try vile.Wire.send(long.prompt)
+            assert sent is .Err(.Silent { waiting_for: "the program to read its input", .. })
+        }
+    }
+}
+
+test "a noisy agent does not get stuck, and broken lines are reported" {
+    provide { std.sys.Host } {
+        let noisy = record(shell(r#"head -c 3000000 /dev/zero | tr '\0' 'x' | fold -w 100 >&2; text fine; bye; read d"#), hello_ask())?
+        assert noisy.turn.text == "fine" && noisy.turn.problems.is_empty()
+        let broken = record(shell(r#"head -c 68000000 /dev/zero | tr '\0' 'x'; echo; say hello; text "$(printf 'a\377b')"; bye; read d"#), hello_ask())?
+        assert broken.turn.text == "a\u{fffd}b"
+        assert broken.turn.problems.len() == 3
+        assert broken.turn.problems[0].contains("longer than the limit") && broken.turn.problems[2].contains("not valid UTF-8")
+    }
+}
+
+test "programs left running are named and stopped" {
+    provide { std.sys.Host } {
+        let quick = Agent { leave_ns: 300_000_000, ..shell(r#"sleep 600 & text $!; bye; read d"#) }
+        let run = record(quick, hello_ask())?
+        assert run.goodbye.on_its_own && run.goodbye.left_behind == ["sleep"]
+        assert !alive(run.turn.text)
+        let stubborn = Agent { leave_ns: 300_000_000, ..shell(r#"text $$; bye; while :; do sleep 1; done"#) }
+        let stayed = record(stubborn, hello_ask())?
+        assert !stayed.goodbye.on_its_own && stayed.goodbye.status == .Some(-9)
+        assert !alive(stayed.turn.text)
+        if std.os.target() is .Linux {
+            let away = Agent { leave_ns: 300_000_000, ..shell(r#"setsid sleep 600 & sleep 0.2; text away; bye; read d"#) }
+            let found = record(away, hello_ask())?
+            assert found.goodbye.left_behind.len() == 1
+        }
+    }
+}
+
+test "a failed look at running programs is an error, not a clean goodbye" {
+    provide { std.sys.Host } {
+        let running = start(shell("read d"))?
+        let looked = provide { NoPs } { try still_running(running) }
+        put_away(move running)
+        assert looked is .Err(.Io { doing: "list running programs", .. })
+    }
+}
+
+test "the sandbox stops writes outside its folder and hides your keys" {
+    provide { std.sys.Host } {
+        let kept = std.test.TempDir.new_in("/var/tmp", "vile-test-")?
+        defer kept.close_quiet()
+        let home = kept.path()
+        let ssh = std.path.join(home, ".ssh")
+        std.sys.Fs.make_dir_all(ssh)?
+        std.sys.write_text(std.path.join(ssh, "id"), "private")?
+        std.sys.write_text(std.path.join(home, ".netrc"), "private")?
+        std.sys.write_text(std.path.join(home, "plain"), "plain")?
+        let bin = std.path.join(home, ".codex/bin")
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.write_text(std.path.join(home, ".codex/auth.json"), "private")?
+        std.sys.write_text(std.path.join(bin, "tool"), "echo a tool")?
+        let agent = std.path.join(bin, "agent")
+        std.sys.write_text(agent, "#!/bin/sh\nexec sh \"$@\"\n")?
+        host_shell("chmod +x '$agent' && ln -s bin '$home/.codex/current' && ln -s '$home/.codex/current/agent' '$home/agent'")?
+        let script = r#"
+try() { if (eval "$2") >/dev/null 2>&1; then echo "$1 yes"; else echo "$1 no"; fi; }
+all=$(
+  try inside "echo a > '$PWD/a' && cat '$PWD/a'"
+  try outside "echo a > '$REAL/b'"
+  try ssh "cat '$REAL/.ssh/id' | grep private"
+  try netrc "cat '$REAL/.netrc' | grep private"
+  try plain "cat '$REAL/plain' | grep plain"
+  try own "sh '$REAL/.codex/bin/tool' | grep tool"
+  try auth "cat '$REAL/.codex/auth.json' | grep private"
+  try host "kill -0 $HOST || ps -p $HOST -o pid= | grep $HOST"
+  try apps "lsappinfo list | grep ."
+  try clipboard "pbpaste | grep ."
+  try keychain "security find-generic-password -s planted -w '$REAL/Library/Keychains/vile.keychain-db' | grep private"
+)
+text "$(echo "$all" | tr '\n' ',')"; bye; read d"#
+        let watched = Agent {
+            env: [Variable { name: "REAL", value: home.clone() }, Variable { name: "HOST", value: "${std.sys.Process.pid()}" }]
+            ..shell(script)
+        }
+        watched.program = std.path.join(home, "agent")
+        let keychain = std.path.join(home, "Library/Keychains/vile.keychain-db")
+        if std.os.target() is .MacOs {
+            std.sys.Fs.make_dir_all(std.path.join(home, "Library/Keychains"))?
+            host_shell("security create-keychain -p x '$keychain' && security add-generic-password -A -s planted -a me -w private '$keychain'")?
+        }
+        defer drop_keychain(keychain)
+        provide { OtherHome(home) } {
+            let free = record(watched, hello_ask())?.turn.text
+            assert free.starts_with("inside yes,outside yes,ssh yes,netrc yes,plain yes,own yes,auth yes,host yes,")
+            assert std.os.target() is .Linux || free.ends_with("keychain yes,")
+            assert std.sys.Fs.exists(std.path.join(home, "b"))?
+            std.sys.Fs.remove(std.path.join(home, "b"))?
+            let caged = record(Agent { sandbox: true, ..watched.clone() }, hello_ask())?.turn.text
+            let sees_others = if std.os.target() is .Linux { "no" } else { "yes" }
+            assert caged == "inside yes,outside no,ssh no,netrc no,plain yes,own yes,auth no,host $sees_others,apps no,clipboard no,keychain no,"
+            assert !std.sys.Fs.exists(std.path.join(home, "b"))?
+            assert (try record(Agent { sandbox: true, home: .Mine, ..watched.clone() }, hello_ask())) is .Err(.Io { .. })
+        }
+    }
+}

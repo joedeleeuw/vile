@@ -1,0 +1,208 @@
+namespace vile_cli
+
+priv const SLICE_NS: u64 = 5_000_000
+priv const SAVE_AFTER_NS: u64 = 100_000_000
+
+priv fn read_input(mut lines: vile.LineReader) -> Option<Vec<vile.Heard>> needs { std.sys.Stdio } fails { vile.Error } {
+    let bytes = std.bytes.Bytes.new()
+    let count = std.sys.Stdio.read_in(mut bytes) catch {
+        std.sys.IoError { path, kind } => fail .Io { doing: "read the app's lines", path, reason: "$kind" }
+    }
+    if count == 0 { .None } else { .Some(lines.push(bytes.view_of())) }
+}
+
+priv fn say(lines: Vec<str>, chunk: u64) needs { std.sys.Stdio } fails { vile.Error } {
+    for line in lines {
+        let text = "$line\n"
+        let raw: [u8] = text
+        let size = if chunk == 0 { raw.len } else { chunk }
+        let at: u64 = 0
+        while at < raw.len {
+            let end = std.num.min(at + size, raw.len)
+            std.sys.Stdio.write_out(raw[at..end]) catch {
+                std.sys.IoError { path, kind } => fail .Io { doing: "answer the app", path, reason: "$kind" }
+            }
+            at = end
+        }
+    }
+}
+
+priv fn refusal(line: str, problem: vile.Error) -> Option<str> {
+    let .Some(value) = json(line) else { return .None }
+    let id = value.get("id") catch { NotFound => return .None }
+    let _ = value.get("method") catch { NotFound => return .None }
+    .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32600,\"message\":${std.json.encode("vile: ${problem.explain()}")}}}")
+}
+
+priv fn play(options: Play) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { vile.Error } {
+    let text = text_of(options.file)?
+    if is_model(text) { fail .BadRecording { detail: "it holds model calls, and there is no program to play. Use vile.ModelPlayer in a test" } }
+    let player = vile.Player.open(vile.Recording.parse(text)?)
+    say(player.start(), options.chunk)?
+    let lines = vile.LineReader.new()
+    while read_input(mut lines)? is .Some(heard) {
+        for one in heard {
+            let .Line { text: line } = one else { fail .Protocol { detail: "the app sent a line that is not UTF-8 or is too long" } }
+            match try player.hear(line) {
+                .Ok(answers) => say(answers, options.chunk)?
+                .Err(problem) => {
+                    if refusal(line, problem) is .Some(answer) { say([answer], options.chunk)? }
+                    fail problem
+                }
+            }
+        }
+    }
+    if player.left() > 0 { fail .Unfinished { left: player.left() } }
+    0
+}
+
+priv fn hello_script() -> Vec<Vec<vile.Beat>> {
+    [[vile.Beat.Think { text: "Someone is here." }, vile.Beat.Say { text: "Hello from the fake agent. " }, vile.Beat.Say { text: "I have no model behind me." }]]
+}
+
+priv fn fake(options: Fake) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { vile.Error } {
+    let turns = match options.script {
+        .None => hello_script()
+        .Some(path) => {
+            let text = text_of(path)?
+            std.json.decode<Vec<Vec<vile.Beat>>>(text) catch {
+                bad => fail .Io { doing: "read the script", path: path.clone(), reason: std.json.Bad.format_in(bad, text) }
+            }
+        }
+    }
+    let agent = vile.FakeAgent.new(protocol_of(options.protocol), turns)
+    let lines = vile.LineReader.new()
+    while read_input(mut lines)? is .Some(heard) {
+        for one in heard { if one is .Line { text } { say(agent.hear(text), 0)? } }
+    }
+    0
+}
+
+priv struct Tapped {
+    file: str
+    secrets: Vec<vile.Secret>
+    places: Vec<vile.Place>
+    protocol: Option<vile.Protocol>
+    steps: Vec<vile.Step>
+    saved: u64
+}
+
+priv fn note(mut tapped: Tapped, side: vile.Side, heard: Vec<vile.Heard>) needs { std.sys.Stdio } {
+    for one in heard {
+        match one {
+            .Line { text } | .BadUtf8 { text } => {
+                if side is .App { learn(mut tapped, text) }
+                tapped.steps.push(vile.Step { from: side, line: text.clone() })
+            }
+            _ => std.sys.Stdio.eprintln("vile: a line was too long, so the recording misses it")
+        }
+    }
+}
+
+priv fn learn(mut tapped: Tapped, line: str) {
+    let .Some(value) = json(line) else { return }
+    let params = value.get("params") catch { NotFound => return }
+    if tapped.protocol.is_none() {
+        tapped.protocol = .Some(match (try params.get("protocolVersion")) {
+            .Ok(version) => if "$version" == "2" { .AcpV2 } else { .AcpV1 }
+            .Err(_) => .Codex
+        })
+    }
+    if (try params.get("cwd")) is .Ok(.Str { value: folder }) { tapped.places.push(vile.Place { path: folder.clone(), label: vile.WORK }) }
+}
+
+priv fn save_tapped(mut tapped: Tapped) needs { std.sys.Fs } fails { vile.Error } {
+    if tapped.saved == tapped.steps.len() { return }
+    let recording = vile.Recording { protocol: tapped.protocol ?? .AcpV1, steps: tapped.steps.clone() }
+    recording.clean(tapped.secrets.view_of(), tapped.places.view_of())?
+    vile_cli.live.save(tapped.file, recording, tapped.secrets.view_of())?
+    tapped.saved = tapped.steps.len()
+}
+
+priv fn broken(doing: str, problem: std.sys.IoError) -> vile.Error {
+    vile.Error.Io { doing: doing.clone(), path: problem.path.clone(), reason: "${problem.kind}" }
+}
+
+priv fn is_wait(problem: std.sys.IoError) -> bool { problem.kind is .TimedOut || problem.kind is .WouldBlock }
+
+priv fn tap(options: Tap) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { vile.Error } {
+    if options.command.is_empty() { fail wrong("PROGRAM", "say which agent to run, after --") }
+    let secrets = vile_cli.live.secrets_around()
+    for name in options.secret_env { secrets.push(secret(name)?) }
+    let _ = vile.redact("", secrets.view_of())?
+    let tapped = Tapped { file: options.file.clone(), secrets, places: vile_cli.live.places_around()?, protocol: .None, steps: [], saved: 0 }
+    let command = std.sys.Command {
+        program: options.command[0].clone(), args: [options.command[i].clone() for i in 1..options.command.len()], cwd: ""
+        stdout: .Capture, stderr: .Inherit, timeout_ns: 0
+    }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch {
+        problem => fail broken("start ${options.command[0]}", problem)
+    }
+    let outcome = try carry(mut child, mut tapped)
+    match outcome {
+        .Err(problem) => {
+            child.abort()
+            save_tapped(mut tapped)?
+            fail problem
+        }
+        .Ok(_) => ()
+    }
+    let exit = child.wait() catch { problem => fail broken("wait for the agent", problem) }
+    save_tapped(mut tapped)?
+    match exit {
+        .Code { code } => code
+        .Signal { number } => 128 + number
+        .Unknown => 1
+    }
+}
+
+priv fn carry(mut child: std.sys.IoChild, mut tapped: Tapped) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { vile.Error } {
+    let from_app = vile.LineReader.new()
+    let from_agent = vile.LineReader.new()
+    let waiting = std.bytes.Bytes.new()
+    let app_open = true
+    let last = std.sys.Clock.now()
+    while true {
+        let busy = false
+        if app_open && waiting.is_empty() {
+            match try std.sys.read_fd_within(0, "<stdin>", mut waiting, SLICE_NS, false) {
+                .Ok(0) => {
+                    app_open = false
+                    note(mut tapped, .App, from_app.finish())
+                    child.close_stdin()
+                }
+                .Ok(_) => {
+                    busy = true
+                    note(mut tapped, .App, from_app.push(waiting.view_of()))
+                }
+                .Err(problem) => if !is_wait(problem) { fail broken("read the app's lines", problem) }
+            }
+        }
+        if !waiting.is_empty() {
+            match try child.write_some(waiting.view_of()) {
+                .Ok(count) => {
+                    waiting.consume(count)
+                    busy = true
+                }
+                .Err(problem) => {
+                    if problem.kind is .BrokenPipe { waiting.clear() } else if !is_wait(problem) { fail broken("write to the agent", problem) }
+                }
+            }
+        }
+        let bytes = std.bytes.Bytes.new()
+        match try child.read_stdout_within(mut bytes, SLICE_NS) {
+            .Ok(0) => {
+                note(mut tapped, .Agent, from_agent.finish())
+                return
+            }
+            .Ok(_) => {
+                busy = true
+                std.sys.Stdio.write_out(bytes.view_of()) catch { problem => fail broken("answer the app", problem) }
+                note(mut tapped, .Agent, from_agent.push(bytes.view_of()))
+            }
+            .Err(problem) => if !is_wait(problem) { fail broken("read the agent's output", problem) }
+        }
+        let now = std.sys.Clock.now()
+        if busy { last = now } else if now - last >= SAVE_AFTER_NS { save_tapped(mut tapped)? }
+    }
+}

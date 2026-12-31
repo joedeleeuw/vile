@@ -1,0 +1,6 @@
+Package {
+    name: "vile"
+    version: "0.2.0"
+    src: "src"
+    caps: []
+}

@@ -1,0 +1,82 @@
+namespace vile
+
+/// Longest line a `LineReader` keeps by default: 64 MiB.
+pub const MAX_LINE_BYTES: u64 = 67_108_864
+
+/// What a transport heard from the agent.
+@derive(Eq, Show)
+pub enum Heard {
+    Line { text: str }
+    /// The line was not valid UTF-8. `text` has the bad bytes replaced.
+    BadUtf8 { text: str }
+    /// The line was over the limit and was dropped.
+    TooLong
+    /// Nothing came for as long as the transport waits.
+    Silent
+    /// The agent's output ended.
+    Closed { status: Option<i32> }
+}
+
+/// Cuts a byte stream into lines, wherever the chunks happen to break.
+pub struct LineReader {
+    priv kept: std.bytes.Bytes
+    priv max_bytes: u64
+    priv dropping: bool = false
+}
+
+pub fn LineReader.new() -> LineReader { LineReader.with_limit(MAX_LINE_BYTES) }
+
+pub fn LineReader.with_limit(max_bytes: u64) -> LineReader {
+    LineReader { kept: std.bytes.Bytes.new(), max_bytes }
+}
+
+priv fn read_line(raw: [u8]) -> Heard {
+    let end = if raw.len > 0 && raw[raw.len - 1] == 13u8 { raw.len - 1 } else { raw.len }
+    match (try std.text.from_utf8_slice(raw[0u64..end])) {
+        .Ok(text) => Heard.Line { text }
+        .Err(_) => {
+            let owned: Vec<u8> = Vec.with_capacity(end)
+            owned.push_bytes(raw[0u64..end])
+            Heard.BadUtf8 { text: owned.into_str_lossy() }
+        }
+    }
+}
+
+/// Adds a chunk and returns the lines it completed. Empty lines are skipped.
+pub fn LineReader.push(mut reader: LineReader, chunk: [u8]) -> Vec<Heard> {
+    let out: Vec<Heard> = []
+    let at: u64 = 0
+    while at < chunk.len {
+        let end = std.bytes.find_byte(chunk, at, chunk.len, 10u8)
+        let complete = end < chunk.len
+        if !reader.dropping {
+            reader.kept.push_bytes(chunk[at..end])
+            if reader.kept.len() > reader.max_bytes {
+                reader.kept.clear()
+                reader.dropping = true
+                out.push(.TooLong)
+            }
+        }
+        if complete {
+            if !reader.dropping { reader.take_into(mut out) }
+            reader.dropping = false
+        }
+        at = end + 1
+    }
+    out
+}
+
+/// Returns the last line if the stream ended without a line break.
+pub fn LineReader.finish(mut reader: LineReader) -> Vec<Heard> {
+    let out: Vec<Heard> = []
+    reader.take_into(mut out)
+    reader.dropping = false
+    out
+}
+
+priv fn LineReader.take_into(mut reader: LineReader, mut out: Vec<Heard>) {
+    let heard = read_line(reader.kept.view_of())
+    reader.kept.clear()
+    if heard is .Line { text } && text.trim().is_empty() { return }
+    out.push(heard)
+}

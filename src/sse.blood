@@ -1,0 +1,82 @@
+namespace vile
+
+/// Most bytes one unfinished server-sent event may hold: 4 MiB.
+pub const MAX_EVENT_BYTES: u64 = 4_194_304
+
+/// One server-sent event.
+@derive(Eq, Show)
+pub struct SseEvent {
+    pub event: str
+    pub data: str
+    pub id: str
+}
+
+/// Cuts a byte stream into server-sent events, wherever the chunks happen to break.
+pub struct SseReader {
+    priv kept: std.bytes.Bytes
+    priv max_bytes: u64
+    priv event: str = ""
+    priv id: str = ""
+    priv data: Vec<str> = []
+    priv data_bytes: u64 = 0
+    priv first: bool = true
+    priv after_cr: bool = false
+}
+
+pub fn SseReader.new() -> SseReader { SseReader.with_limit(MAX_EVENT_BYTES) }
+
+pub fn SseReader.with_limit(max_bytes: u64) -> SseReader { SseReader { kept: std.bytes.Bytes.new(), max_bytes } }
+
+/// Adds a chunk and returns the events it completed.
+pub fn SseReader.push(mut reader: SseReader, chunk: [u8]) -> Vec<SseEvent> fails { Error } {
+    let out: Vec<SseEvent> = []
+    for i in 0..chunk.len {
+        let b = chunk[i]
+        if b == 10u8 && reader.after_cr {
+            reader.after_cr = false
+            continue
+        }
+        reader.after_cr = b == 13u8
+        if b != 10u8 && b != 13u8 {
+            reader.kept.push_byte(b)
+            if reader.kept.len() + reader.data_bytes > reader.max_bytes {
+                fail .Protocol { detail: "one server-sent event is over ${reader.max_bytes} bytes" }
+            }
+            continue
+        }
+        if take_sse_line(mut reader) is .Some(event) { out.push(event) }
+    }
+    out
+}
+
+/// Returns the event that was still open when the stream ended, if there was one.
+/// Browsers drop such an event, because the server never finished it.
+pub fn SseReader.finish(mut reader: SseReader) -> Option<SseEvent> {
+    if !reader.kept.is_empty() { let _ = take_sse_line(mut reader) }
+    take_event(mut reader)
+}
+
+priv fn take_event(mut reader: SseReader) -> Option<SseEvent> {
+    let data = std.mem.replace(mut reader.data, [])
+    let event = std.mem.replace(mut reader.event, "")
+    reader.data_bytes = 0
+    if data.is_empty() { return .None }
+    .Some(SseEvent { event: if event.is_empty() { "message" } else { event }, data: std.text.join(data, "\n"), id: reader.id.clone() })
+}
+
+priv fn take_sse_line(mut reader: SseReader) -> Option<SseEvent> {
+    let line = std.bytes.Bytes.into_str_lossy(std.mem.replace(mut reader.kept, std.bytes.Bytes.new()))
+    if reader.first && line.starts_with("\u{feff}") { line = cut(line, 3, line.len()) }
+    reader.first = false
+    if line.is_empty() { return take_event(mut reader) }
+    let colon = line.find(":") catch { NotFound => line.len() }
+    let name = cut(line, 0, colon)
+    let start = std.num.min(colon + 1, line.len())
+    let value = cut(line, start, line.len())
+    if value.starts_with(" ") { value = cut(value, 1, value.len()) }
+    if name == "event" { reader.event = value } else if name == "id" { reader.id = value } else if name == "data" {
+        reader.data_bytes += value.len() + 1
+        reader.data.push(value)
+    }
+    .None
+}

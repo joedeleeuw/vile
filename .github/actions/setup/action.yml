@@ -1,0 +1,25 @@
+name: Set up
+description: Install Blood and what the tests need
+inputs:
+  blood:
+    description: Blood version, such as 0.0.28
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install LLVM 18 and bubblewrap, and let them make a sandbox
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -yq --no-install-recommends clang-18 lld-18 bubblewrap
+        sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+    - name: Install Blood
+      shell: bash
+      env:
+        BLOOD_VERSION: ${{ inputs.blood }}
+      run: |
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+        sh "$RUNNER_TEMP/install.sh"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"

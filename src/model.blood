@@ -1,0 +1,345 @@
+namespace vile
+
+/// Which of the common streaming formats a model server uses.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Provider {
+    /// OpenAI Responses.
+    OpenAi
+    /// Anthropic Messages.
+    Anthropic
+    /// Chat Completions, which OpenRouter and most local servers use.
+    Chat
+}
+
+/// One piece of a made-up model answer.
+@derive(Eq, Show, std.Json)
+pub enum ModelBeat {
+    Say { text: str }
+    Think { text: str }
+    CallTool { id: str, name: str, input: str }
+    Usage { input: u64, output: u64 }
+    Stop { reason: str }
+    Fail { message: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ModelToolCall {
+    pub id: str
+    pub name: str
+    /// The arguments, as JSON text.
+    pub input: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Usage {
+    pub input: u64
+    pub output: u64
+}
+
+/// A model's streamed answer, put back together.
+@derive(Eq, Show, std.Json)
+pub struct ModelTurn {
+    pub text: str
+    pub thought: str
+    pub tools: Vec<ModelToolCall>
+    pub usage: Option<Usage>
+    /// Why the model stopped, in the provider's own word. Empty when it never said.
+    pub stop: str
+    pub error: Option<str>
+    /// True when the stream ended in the middle of an event.
+    pub cut_off: bool
+}
+
+priv struct Building { key: str, call: ModelToolCall }
+
+priv struct Reading { turn: ModelTurn, tools: Vec<Building>, input: Option<u64>, output: Option<u64> }
+
+/// Reads a whole streamed answer.
+pub fn read_model_stream(provider: Provider, stream: [u8]) -> ModelTurn fails { Error } {
+    let reader = SseReader.new()
+    let events = reader.push(stream)?
+    let open = reader.finish()
+    let answer = Reading {
+        turn: ModelTurn { text: "", thought: "", tools: [], usage: .None, stop: "", error: .None, cut_off: open.is_some() }
+        tools: [], input: .None, output: .None
+    }
+    for event in events { hear_event(mut answer, provider, event)? }
+    let turn = answer.turn
+    turn.tools = [built.call.clone() for built in answer.tools]
+    if answer.input.is_some() || answer.output.is_some() {
+        turn.usage = .Some(Usage { input: answer.input ?? 0, output: answer.output ?? 0 })
+    }
+    turn
+}
+
+priv fn hear_event(mut answer: Reading, provider: Provider, event: SseEvent) fails { Error } {
+    if event.data.trim() == "[DONE]" { return }
+    let .Some(value) = parse_json(event.data) else { fail .Protocol { detail: "a server-sent event does not hold JSON" } }
+    let error = field(value, "error")
+    if event.event == "error" || text_at(value, "type") == "error" || error is .Object { .. } {
+        answer.turn.error = .Some(first_filled([text_at(error, "message"), text_at(value, "message"), "the model stream failed"]))
+        return
+    }
+    match provider {
+        .OpenAi => hear_openai(mut answer, text_at(value, "type"), value)
+        .Anthropic => hear_anthropic(mut answer, text_at(value, "type"), value)
+        .Chat => hear_chat(mut answer, value)
+    }
+}
+
+priv fn tool_at(mut answer: Reading, key: str) -> u64 {
+    for i in 0..answer.tools.len() { if answer.tools[i].key == key { return i } }
+    answer.tools.push(Building { key: key.clone(), call: ModelToolCall { id: "", name: "", input: "" } })
+    answer.tools.len() - 1
+}
+
+priv fn name_tool(mut answer: Reading, at: u64, id: str, name: str) {
+    if !id.is_empty() { answer.tools[at].call.id = id.clone() }
+    if !name.is_empty() { answer.tools[at].call.name = name.clone() }
+}
+
+priv fn count(mut answer: Reading, usage: std.json.Value, names: (str, str)) {
+    if number_at(usage, names.0) is .Some(input) { answer.input = .Some(input) }
+    if number_at(usage, names.1) is .Some(output) { answer.output = .Some(output) }
+}
+
+priv fn hear_openai(mut answer: Reading, kind: str, value: std.json.Value) {
+    if kind == "response.output_text.delta" {
+        answer.turn.text.push(text_at(value, "delta"))
+    } else if kind == "response.reasoning_summary_text.delta" || kind == "response.reasoning_text.delta" {
+        answer.turn.thought.push(text_at(value, "delta"))
+    } else if kind == "response.output_item.added" || kind == "response.output_item.done" {
+        let item = field(value, "item")
+        if text_at(item, "type") != "function_call" { return }
+        let at = tool_at(mut answer, "${field(value, "output_index")}")
+        name_tool(mut answer, at, text_at(item, "call_id"), text_at(item, "name"))
+        if kind == "response.output_item.done" { answer.tools[at].call.input = text_at(item, "arguments") }
+    } else if kind == "response.function_call_arguments.delta" {
+        let at = tool_at(mut answer, "${field(value, "output_index")}")
+        answer.tools[at].call.input.push(text_at(value, "delta"))
+    } else if kind == "response.completed" || kind == "response.incomplete" || kind == "response.failed" {
+        let response = field(value, "response")
+        count(mut answer, field(response, "usage"), ("input_tokens", "output_tokens"))
+        answer.turn.stop = first_filled([text_at(field(response, "incomplete_details"), "reason"), text_at(response, "status")])
+        if field(response, "error") is .Object { .. } { answer.turn.error = .Some(text_at(field(response, "error"), "message")) }
+    }
+}
+
+priv fn hear_anthropic(mut answer: Reading, kind: str, value: std.json.Value) {
+    let delta = field(value, "delta")
+    if kind == "message_start" {
+        count(mut answer, path_of(value, ["message", "usage"]), ("input_tokens", "output_tokens"))
+    } else if kind == "content_block_start" {
+        let block = field(value, "content_block")
+        if text_at(block, "type") == "tool_use" {
+            let at = tool_at(mut answer, "${field(value, "index")}")
+            name_tool(mut answer, at, text_at(block, "id"), text_at(block, "name"))
+        }
+        answer.turn.text.push(text_at(block, "text"))
+        answer.turn.thought.push(text_at(block, "thinking"))
+    } else if kind == "content_block_delta" {
+        answer.turn.text.push(text_at(delta, "text"))
+        answer.turn.thought.push(text_at(delta, "thinking"))
+        if text_at(delta, "type") == "input_json_delta" {
+            let at = tool_at(mut answer, "${field(value, "index")}")
+            answer.tools[at].call.input.push(text_at(delta, "partial_json"))
+        }
+    } else if kind == "message_delta" {
+        count(mut answer, field(value, "usage"), ("input_tokens", "output_tokens"))
+        answer.turn.stop = first_filled([text_at(delta, "stop_reason"), answer.turn.stop])
+    }
+}
+
+priv fn hear_chat(mut answer: Reading, value: std.json.Value) {
+    count(mut answer, field(value, "usage"), ("prompt_tokens", "completion_tokens"))
+    let .List { items } = field(value, "choices") else { return }
+    if items.len() == 0 { return }
+    let delta = field(items[0], "delta")
+    answer.turn.text.push(text_at(delta, "content"))
+    answer.turn.thought.push(first_filled([text_at(delta, "reasoning_content"), text_at(delta, "reasoning")]))
+    answer.turn.stop = first_filled([text_at(items[0], "finish_reason"), answer.turn.stop])
+    let .List { items: calls } = field(delta, "tool_calls") else { return }
+    for i in 0..calls.len() {
+        let at = tool_at(mut answer, "${field(calls[i], "index")}")
+        let function = field(calls[i], "function")
+        name_tool(mut answer, at, text_at(calls[i], "id"), text_at(function, "name"))
+        answer.tools[at].call.input.push(text_at(function, "arguments"))
+    }
+}
+
+/// Writes a made-up answer the way `provider` would stream it, to test a program that reads such streams.
+pub fn model_stream(provider: Provider, beats: Vec<ModelBeat>) -> str {
+    let out = ""
+    let input: u64 = 0
+    let output: u64 = 0
+    for beat in beats {
+        if beat is .Usage { input: read, output: written } {
+            input = read
+            output = written
+        }
+    }
+    if provider is .Anthropic {
+        out.push(event_text("message_start", fill(r#"{"type":"message_start","message":{"role":"assistant","content":[],"usage":{"input_tokens":@,"output_tokens":0}}}"#, ["$input"])))
+    }
+    for i in 0..beats.len() {
+        out.push(match provider {
+            .OpenAi => openai_event(beats[i], "$i", "$input", "$output")
+            .Anthropic => anthropic_event(beats[i], "$i", "$output")
+            .Chat => chat_event(beats[i], "$i", "$input", "$output")
+        })
+    }
+    out
+}
+
+priv fn event_text(name: str, data: str) -> str {
+    if name.is_empty() { "data: $data\n\n" } else { "event: $name\ndata: $data\n\n" }
+}
+
+priv fn openai_event(beat: ModelBeat, index: str, input: str, output: str) -> str {
+    match beat {
+        .Say { text } => event_text("response.output_text.delta", fill(r#"{"type":"response.output_text.delta","output_index":@,"delta":@}"#, [index.clone(), json_text(text)]))
+        .Think { text } => event_text("response.reasoning_summary_text.delta", fill(r#"{"type":"response.reasoning_summary_text.delta","output_index":@,"delta":@}"#, [index.clone(), json_text(text)]))
+        .CallTool { id, name, input: arguments } => {
+            let item = fill(r#"{"type":"function_call","id":@,"call_id":@,"name":@,"arguments":@}"#, [json_text("item-$id"), json_text(id), json_text(name), json_text(arguments)])
+            let opened = fill(r#"{"type":"response.output_item.added","output_index":@,"item":@}"#, [index.clone(), item.replace(json_text(arguments), "\"\"")])
+            let delta = fill(r#"{"type":"response.function_call_arguments.delta","output_index":@,"item_id":@,"delta":@}"#, [index.clone(), json_text("item-$id"), json_text(arguments)])
+            let closed = fill(r#"{"type":"response.output_item.done","output_index":@,"item":@}"#, [index.clone(), item])
+            "${event_text("response.output_item.added", opened)}${event_text("response.function_call_arguments.delta", delta)}${event_text("response.output_item.done", closed)}"
+        }
+        .Usage { .. } => ""
+        .Stop { reason } => event_text("response.completed", fill(r#"{"type":"response.completed","response":{"status":@,"usage":{"input_tokens":@,"output_tokens":@}}}"#, [json_text(reason), input.clone(), output.clone()]))
+        .Fail { message } => event_text("error", fill(r#"{"type":"error","code":"server_error","message":@}"#, [json_text(message)]))
+    }
+}
+
+priv fn anthropic_block(index: str, start: str, delta: str) -> str {
+    let opened = event_text("content_block_start", fill(r#"{"type":"content_block_start","index":@,"content_block":@}"#, [index.clone(), start.clone()]))
+    let middle = event_text("content_block_delta", fill(r#"{"type":"content_block_delta","index":@,"delta":@}"#, [index.clone(), delta.clone()]))
+    let closed = event_text("content_block_stop", fill(r#"{"type":"content_block_stop","index":@}"#, [index.clone()]))
+    "$opened$middle$closed"
+}
+
+priv fn anthropic_event(beat: ModelBeat, index: str, output: str) -> str {
+    match beat {
+        .Say { text } => anthropic_block(index, r#"{"type":"text","text":""}"#, fill(r#"{"type":"text_delta","text":@}"#, [json_text(text)]))
+        .Think { text } => anthropic_block(index, r#"{"type":"thinking","thinking":""}"#, fill(r#"{"type":"thinking_delta","thinking":@}"#, [json_text(text)]))
+        .CallTool { id, name, input } => anthropic_block(
+            index
+            fill(r#"{"type":"tool_use","id":@,"name":@,"input":{}}"#, [json_text(id), json_text(name)])
+            fill(r#"{"type":"input_json_delta","partial_json":@}"#, [json_text(input)])
+        )
+        .Usage { .. } => ""
+        .Stop { reason } => {
+            let delta = event_text("message_delta", fill(r#"{"type":"message_delta","delta":{"stop_reason":@},"usage":{"output_tokens":@}}"#, [json_text(reason), output.clone()]))
+            "$delta${event_text("message_stop", r#"{"type":"message_stop"}"#)}"
+        }
+        .Fail { message } => event_text("error", fill(r#"{"type":"error","error":{"type":"overloaded_error","message":@}}"#, [json_text(message)]))
+    }
+}
+
+priv fn chat_event(beat: ModelBeat, index: str, input: str, output: str) -> str {
+    match beat {
+        .Say { text } => event_text("", fill(r#"{"choices":[{"index":0,"delta":{"content":@}}]}"#, [json_text(text)]))
+        .Think { text } => event_text("", fill(r#"{"choices":[{"index":0,"delta":{"reasoning_content":@}}]}"#, [json_text(text)]))
+        .CallTool { id, name, input: arguments } => event_text("", fill(r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":@,"id":@,"type":"function","function":{"name":@,"arguments":@}}]}}]}"#, [index.clone(), json_text(id), json_text(name), json_text(arguments)]))
+        .Usage { .. } => ""
+        .Stop { reason } => {
+            let ended = event_text("", fill(r#"{"choices":[{"index":0,"delta":{},"finish_reason":@}]}"#, [json_text(reason)]))
+            let usage = event_text("", fill(r#"{"choices":[],"usage":{"prompt_tokens":@,"completion_tokens":@}}"#, [input.clone(), output.clone()]))
+            "$ended${usage}data: [DONE]\n\n"
+        }
+        .Fail { message } => event_text("", fill(r#"{"error":{"message":@,"code":500}}"#, [json_text(message)]))
+    }
+}
+
+/// What a model server sent back.
+@derive(Eq, Show, std.Json)
+pub struct ModelAnswer {
+    pub status: u16
+    pub body: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ModelStep {
+    /// The JSON body that was sent. Headers are never recorded.
+    pub request: str
+    pub answer: ModelAnswer
+}
+
+/// Saved calls to a model server.
+@derive(Eq, Show, std.Json)
+pub struct ModelRecording {
+    pub format: u32 = RECORDING_FORMAT
+    pub provider: Provider
+    pub steps: Vec<ModelStep>
+}
+
+/// Reads a model recording from the text of its file.
+pub fn ModelRecording.parse(text: str) -> ModelRecording fails { Error } {
+    check_format(text)?
+    std.json.decode<ModelRecording>(text) catch { bad => fail .BadRecording { detail: std.json.Bad.format_in(bad, text) } }
+}
+
+/// The text to save. The same recording always gives the same text.
+pub fn ModelRecording.to_text(recording: ModelRecording) -> str { pretty(std.json.encode(recording)) }
+
+/// Takes out secrets and real folder names. Fails, and must not be saved, if a secret is still there.
+pub fn ModelRecording.clean(mut recording: ModelRecording, secrets: [Secret], places: [Place]) fails { Error } {
+    let wanted = needles(secrets)?
+    for i in 0..recording.steps.len() {
+        let (heads, parts) = parts_of(recording.steps[i])
+        clean_steps(mut parts, wanted.view_of(), places)
+        let request = parts[0].line.clone()
+        let lines = ["${heads[n]}${parts[n].line}" for n in 1..parts.len()]
+        recording.steps[i] = ModelStep { request, answer: ModelAnswer { status: recording.steps[i].answer.status, body: std.text.join(lines, "\n") } }
+    }
+    for leak in recording.leaks(secrets)? { fail .Leak { name: leak.name.clone(), step: leak.step } }
+}
+
+/// Looks for `secrets` and for anything shaped like a well-known key.
+pub fn ModelRecording.leaks(recording: ModelRecording, secrets: [Secret]) -> Vec<Leak> fails { Error } {
+    let wanted = needles(secrets)?
+    let out: Vec<Leak> = []
+    for i in 0..recording.steps.len() {
+        let (_, parts) = parts_of(recording.steps[i])
+        for leak in leaks_in(parts.view_of(), wanted.view_of()) { out.push(Leak { step: i, path: leak.path.clone(), name: leak.name.clone() }) }
+    }
+    out
+}
+
+priv fn parts_of(step: ModelStep) -> (Vec<str>, Vec<Step>) {
+    let heads: Vec<str> = [""]
+    let parts: Vec<Step> = [Step { from: .App, line: step.request.clone() }]
+    let body = step.answer.body
+    let lines: Vec<str> = if parse_json(body).is_some() { [body.clone()] } else { body.split("\n") }
+    for line in lines {
+        let head = if line.starts_with("data: ") { "data: " } else if line.starts_with("data:") { "data:" } else { "" }
+        parts.push(Step { from: .Agent, line: cut(line, head.len(), line.len()) })
+        heads.push(head)
+    }
+    (heads, parts)
+}
+
+/// Plays a model server from a recording.
+pub struct ModelPlayer {
+    priv steps: Vec<ModelStep>
+    priv at: u64 = 0
+}
+
+pub fn ModelPlayer.open(recording: ModelRecording) -> ModelPlayer { ModelPlayer { steps: recording.steps.clone() } }
+
+/// Calls of the recording that have not been played yet.
+pub fn ModelPlayer.left(player: ModelPlayer) -> u64 { player.steps.len() - player.at }
+
+/// Takes the next request body and returns the recorded answer with its HTTP status, good or bad.
+pub fn ModelPlayer.hear(mut player: ModelPlayer, request: str) -> ModelAnswer fails { Error } {
+    if player.left() == 0 { fail .Mismatch { step: player.at, path: "$", recorded: "no more calls", got: request.clone() } }
+    let step = player.steps[player.at].clone()
+    let recorded = parse_json(step.request) ?? .Str { value: step.request.clone() }
+    let got = parse_json(request) ?? .Str { value: request.clone() }
+    if compare(recorded, got, Comparing { path: "$", cwd: WORK, any_id: false, any_client: false }) is .Some(Difference { path, recorded: had, got: said }) {
+        fail .Mismatch { step: player.at, path, recorded: had, got: said }
+    }
+    player.at += 1
+    step.answer
+}

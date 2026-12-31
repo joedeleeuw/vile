@@ -1,0 +1,99 @@
+namespace vile
+
+priv const PROVIDERS: [Provider; 3] = [Provider.OpenAi, Provider.Anthropic, Provider.Chat]
+
+priv fn a_full_answer() -> Vec<ModelBeat> {
+    [
+        ModelBeat.Think { text: "hm" }
+        ModelBeat.Say { text: "Hello, " }
+        ModelBeat.Say { text: "wörld" }
+        ModelBeat.CallTool { id: "call-1", name: "weather", input: r#"{"city":"Oslo"}"# }
+        ModelBeat.CallTool { id: "call-2", name: "time", input: "{}" }
+        ModelBeat.Usage { input: 12, output: 7 }
+        ModelBeat.Stop { reason: "done" }
+    ]
+}
+
+test "a made-up answer reads back the same for every provider" {
+    for provider in PROVIDERS {
+        let turn = read_model_stream(provider, model_stream(provider, a_full_answer()))?
+        assert turn == ModelTurn {
+            text: "Hello, wörld", thought: "hm", stop: "done", error: .None, cut_off: false
+            tools: [
+                ModelToolCall { id: "call-1", name: "weather", input: r#"{"city":"Oslo"}"# }
+                ModelToolCall { id: "call-2", name: "time", input: "{}" }
+            ]
+            usage: .Some(Usage { input: 12, output: 7 })
+        }
+    }
+}
+
+test "a failed, cut or silent answer never looks like a finished one" {
+    for provider in PROVIDERS {
+        let failed = read_model_stream(provider, model_stream(provider, [ModelBeat.Say { text: "He" }, ModelBeat.Fail { message: "overloaded" }]))?
+        assert failed.error == .Some("overloaded") && failed.stop.is_empty()
+        let whole = model_stream(provider, [ModelBeat.Say { text: "Hello" }, ModelBeat.Stop { reason: "done" }])
+        let half = read_model_stream(provider, whole[0..(whole.find("Hello")? + 5)])?
+        assert half.cut_off && half.stop.is_empty()
+        assert (try read_model_stream(provider, "data: {not json}\n\n")) is .Err(.Protocol { .. })
+    }
+}
+
+test "event streams read the same wherever they are cut" {
+    let stream = "\u{feff}: hi\r\nid: 7\r\nevent: a\r\ndata: one\r\ndata:two\r\n\r\ndata: é\n\nretry: 5\n\n\rdata: last\r\r"
+    let wanted: Vec<SseEvent> = [
+        SseEvent { event: "a", data: "one\ntwo", id: "7" }
+        SseEvent { event: "message", data: "é", id: "7" }
+        SseEvent { event: "message", data: "last", id: "7" }
+    ]
+    let raw: [u8] = stream
+    for size in 1u64..=raw.len {
+        let reader = SseReader.new()
+        let events: Vec<SseEvent> = []
+        let at: u64 = 0
+        while at < raw.len {
+            let end = std.num.min(at + size, raw.len)
+            events.append_move(reader.push(raw[at..end])?)
+            at = end
+        }
+        assert events == wanted && reader.finish().is_none()
+    }
+    let small = SseReader.with_limit(8)
+    assert (try small.push("data: 123456789")) is .Err(.Protocol { .. })
+}
+
+priv fn one_call(provider: Provider, request: str, status: u16, body: str) -> ModelRecording {
+    ModelRecording { provider, steps: [ModelStep { request: request.clone(), answer: ModelAnswer { status, body: body.clone() } }] }
+}
+
+test "a key cut anywhere across a model stream is gone" {
+    for provider in PROVIDERS {
+        for at in 1u64..KEY.len() {
+            let (head, tail) = (cut(KEY, 0, at), cut(KEY, at, KEY.len()))
+            let stream = model_stream(provider, [ModelBeat.Say { text: "it is $head" }, ModelBeat.Say { text: tail }, ModelBeat.Stop { reason: "done" }])
+            let recording = one_call(provider, fill(r#"{"input":@}"#, [json_text("say $KEY")]), 200, stream)
+            recording.clean(the_key().view_of(), [])?
+            let text = recording.to_text()
+            assert no_part_left(text, json_inner(json_inner(KEY))) && no_part_left(text, cut(KEY, 0, 19))
+            let turn = read_model_stream(provider, recording.steps[0].answer.body)?
+            assert turn.text == "it is <REDACTED:MY_KEY>" || turn.text == "it is <REDACTED:MY_KEY><REDACTED:MY_KEY>"
+            assert turn.stop == "done"
+        }
+    }
+}
+
+test "a key in an error body is gone, and the error keeps its status" {
+    let body = "{\n  \"error\": {\"message\": ${json_text("Incorrect API key provided: $KEY")}}\n}"
+    let recording = one_call(.OpenAi, "{}", 401, body)
+    recording.clean(the_key().view_of(), [])?
+    let text = recording.to_text()
+    assert no_part_left(text, json_inner(json_inner(KEY))) && text.contains("<REDACTED:MY_KEY>")
+    let saved = ModelRecording.parse(text)?
+    assert saved == recording
+    let player = ModelPlayer.open(saved)
+    assert (try player.hear(r#"{"other":1}"#)) is .Err(.Mismatch { path: "$.other", .. })
+    assert player.left() == 1
+    let answer = player.hear("{}")?
+    assert answer.status == 401 && answer.body.contains("Incorrect API key")
+    assert (try player.hear("{}")) is .Err(.Mismatch { recorded: "no more calls", .. })
+}

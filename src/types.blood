@@ -1,0 +1,162 @@
+namespace vile
+
+/// The language an agent program speaks on its standard input and output.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Protocol {
+    /// Agent Client Protocol, version 1.
+    AcpV1
+    /// Agent Client Protocol, version 2, which is still a draft.
+    AcpV2
+    /// `codex app-server`.
+    Codex
+}
+
+/// What to say when the agent asks for permission.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Answer {
+    Allow
+    Reject
+    Cancel
+    /// Pick an option the agent never offered. A careful agent treats this as a no.
+    Unoffered
+    /// Reply with a JSON-RPC error. A careful agent treats this as a no.
+    Error
+}
+
+/// When to cancel the turn.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CancelWhen {
+    Never
+    FirstUpdate
+    Updates { count: u64 }
+    Permission
+    ToolCall
+}
+
+/// One question for an agent, and how to behave while it works.
+@derive(Eq, Show, std.Json)
+pub struct Ask {
+    pub prompt: str
+    pub answer: Answer = .Reject
+    pub cancel: CancelWhen = .Never
+}
+
+/// Why a turn ended.
+@derive(Eq, Show, std.Json)
+pub enum Stop {
+    Done
+    Cancelled
+    /// Another reason the agent gave, such as `max_tokens` or `refusal`.
+    Other { reason: str }
+    Failed { trouble: Trouble, message: str }
+}
+
+/// What kind of failure the agent reported.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Trouble {
+    /// The agent is not signed in.
+    SignIn
+    /// A quota or rate limit.
+    Limit
+    Other
+}
+
+/// A tool the agent used. Later updates for the same `id` change the entry.
+@derive(Eq, Show, std.Json)
+pub struct ToolCall {
+    pub id: str
+    pub title: str
+    pub kind: str
+    pub status: str
+    /// What the agent passed to the tool, as JSON. Empty when it did not say.
+    pub input: str
+}
+
+/// A permission the agent asked for, and the reply it got.
+@derive(Eq, Show, std.Json)
+pub struct Permission {
+    pub title: str
+    pub reply: Reply
+}
+
+@derive(Eq, Show, std.Json)
+pub enum Reply {
+    Picked { option: str }
+    Cancelled
+    Error
+}
+
+/// Everything that happened between a prompt and the end of the agent's turn.
+@derive(Eq, Show, std.Json)
+pub struct Turn {
+    pub stop: Stop
+    pub text: str
+    pub thought: str
+    pub tools: Vec<ToolCall>
+    pub permissions: Vec<Permission>
+    /// Methods the agent called that vile does not offer. Each got error -32601.
+    pub refused: Vec<str>
+    /// Places where the agent broke the protocol, in plain words.
+    pub problems: Vec<str>
+    /// True when vile asked the agent to cancel.
+    pub cancel_sent: bool
+}
+
+/// Who sent a line.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Side { App, Agent }
+
+/// Why a call failed.
+@derive(Eq, Show)
+pub enum Error {
+    /// A file, program or pipe failed.
+    Io { doing: str, path: str, reason: str }
+    /// The agent said nothing for as long as the transport allows.
+    Silent { waiting_for: str, stderr: Vec<str> }
+    /// The agent's output ended too early. `status` is negative for a signal.
+    Exited { waiting_for: str, status: Option<i32>, stderr: Vec<str> }
+    /// Someone pressed Ctrl-C, or asked this process to stop.
+    Interrupted
+    /// The agent's reply made it impossible to go on.
+    Protocol { detail: str }
+    /// The app said something other than what the recording has.
+    Mismatch { step: u64, path: str, recorded: str, got: str }
+    /// The recording has more in it than was replayed.
+    Unfinished { left: u64 }
+    /// The file is not a recording this version can read.
+    BadRecording { detail: str }
+    /// A secret is still there after cleaning, so nothing was saved.
+    Leak { name: str, step: u64 }
+    /// The secret is too short to find without hitting ordinary words.
+    ShortSecret { name: str }
+}
+
+/// Says what went wrong, and what to do about it, in one or two plain sentences.
+pub fn Error.explain(error: Error) -> str {
+    match error {
+        .Io { doing, path, reason } => "could not $doing: $path: $reason"
+        .Silent { waiting_for, stderr } => "the agent went quiet while vile was waiting for $waiting_for${last_words(stderr)}"
+        .Exited { waiting_for, status, stderr } => "the agent stopped${ending(status)} while vile was waiting for $waiting_for${last_words(stderr)}"
+        .Interrupted => "stopped, because it was asked to. The agent was stopped too"
+        .Protocol { detail } => "the agent broke the protocol: $detail"
+        .Mismatch { step, path, recorded, got } => "line ${step + 1} of the recording does not match at $path\n  recorded: $recorded\n  now:      $got"
+        .Unfinished { left } => "$left more lines of the recording were never reached"
+        .BadRecording { detail } => "this recording cannot be used: $detail"
+        .Leak { name, step } => "not saved, because $name is still in line ${step + 1}"
+        .ShortSecret { name } => "$name is shorter than $MIN_SECRET_BYTES bytes, so vile cannot find it without hitting ordinary words"
+    }
+}
+
+priv fn ending(status: Option<i32>) -> str {
+    match status {
+        .Some(code) => if code < 0 { " (signal ${-code})" } else { " (exit status $code)" }
+        .None => ""
+    }
+}
+
+priv fn last_words(stderr: Vec<str>) -> str {
+    if stderr.is_empty() { return "" }
+    let from = if stderr.len() > 5 { stderr.len() - 5 } else { 0 }
+    let lines = ["\n  ${stderr[i]}" for i in from..stderr.len()]
+    "\nIts last words:${std.text.join(lines, "")}"
+}

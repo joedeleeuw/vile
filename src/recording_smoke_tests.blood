@@ -1,0 +1,78 @@
+namespace vile
+
+priv fn sample(protocol: Protocol) -> Recording fails { Error } {
+    provide { Wire.Fake(FakeAgent.new(protocol, [asks_first()])) } {
+        record(protocol, "/home/me/shop", Ask { prompt: "make hello.txt in /home/me/shop" }, [])?.1
+    }
+}
+
+test "a recording survives its file and answers the same question the same way" {
+    for protocol in PROTOCOLS {
+        let recording = sample(protocol)?
+        let text = recording.to_text()
+        assert !text.contains("/home/me")
+        assert Recording.parse(text)? == recording
+        let turn = replay(recording)?
+        assert turn.text == "Let me check. left it, bye"
+        assert turn.stop == .Done
+    }
+}
+
+test "a changed question, a cut and an addition are all noticed" {
+    let recording = sample(.AcpV1)?
+    let changed = Recording { ask: .Some(Ask { prompt: "make bye.txt" }), ..recording.clone() }
+    assert (try replay(changed)) is .Err(.Mismatch { path: "$.params.prompt[0].text", .. })
+    let longer = recording.clone()
+    longer.steps.push(Step { from: .App, line: "{}" })
+    assert (try replay(longer)) is .Err(.Unfinished { left: 1 })
+    let shorter = recording.clone()
+    let _ = shorter.steps.pop()?
+    assert (try replay(shorter)) is .Err(.Exited { .. })
+    let old = r#"{"format_version":1,"dialect":"AcpV1","recorded_root":"<ROOT>","steps":[]}"#
+    assert (try Recording.parse(old)) is .Err(.BadRecording { detail }) && detail.contains("missing")
+}
+
+test "another app may use its own ids, name, folder and key order" {
+    let player = Player.open(sample(.AcpV1)?)
+    assert player.start().is_empty()
+    let opened = player.hear(r#"{"id":"a","method":"initialize","jsonrpc":"2.0","params":{"clientInfo":{"name":"shop","version":"9"},"protocolVersion":1,"clientCapabilities":{"terminal":false,"fs":{"writeTextFile":false,"readTextFile":false}}}}"#)?
+    assert opened.len() == 1 && opened[0].contains(r#""id":"a""#)
+    let _ = player.hear(r#"{"jsonrpc":"2.0","id":"b","method":"session/new","params":{"cwd":"/tmp/x","mcpServers":[]}}"#)?
+    let asked = player.hear(r#"{"jsonrpc":"2.0","id":"c","method":"session/prompt","params":{"sessionId":"fake-session","prompt":[{"type":"text","text":"make hello.txt in /tmp/x"}]}}"#)?
+    assert asked.len() == 2
+    let wrong = try player.hear(r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":{"outcome":"selected","optionId":"option-allow_once"}}}"#)
+    assert wrong is .Err(.Mismatch { path: "$.result.outcome.optionId", .. })
+    let ended = player.hear(r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":{"outcome":"selected","optionId":"option-reject_once"}}}"#)?
+    assert ended[ended.len() - 1].contains(r#""id":"c""#)
+    assert player.left() == 0
+}
+
+test "lines the app sent back to back may come in either order" {
+    let steps: Vec<Step> = [
+        Step { from: .App, line: r#"{"method":"one"}"# }
+        Step { from: .App, line: r#"{"method":"two"}"# }
+        Step { from: .Agent, line: r#"{"method":"done"}"# }
+    ]
+    let player = Player.open(Recording { protocol: .Codex, steps })
+    assert player.hear(r#"{"method":"two"}"#)?.is_empty()
+    assert player.hear(r#"{"method":"one"}"#)? == [r#"{"method":"done"}"#]
+}
+
+test "a hidden place matches any place, but the text around it still counts" {
+    let recording = Recording { protocol: .AcpV1, steps: [Step { from: .App, line: r#"{"method":"m","params":{"command":"/Users/ana/bin/tool --port 1","on":"anas-laptop.local"}}"# }] }
+    recording.clean([], [Place { path: "/Users/ana", label: "<HOME>" }, Place { path: "anas-laptop.local", label: "<HOST>" }])?
+    assert recording.steps[0].line == r#"{"method":"m","params":{"command":"<HOME>/bin/tool --port 1","on":"<HOST>"}}"#
+    let elsewhere = Player.open(recording)
+    assert elsewhere.hear(r#"{"method":"m","params":{"command":"/home/bo/bin/tool --port 1","on":"build-7"}}"#)?.is_empty()
+    let another = Player.open(recording)
+    let wrong = try another.hear(r#"{"method":"m","params":{"command":"/home/bo/bin/tool --port 2","on":"build-7"}}"#)
+    assert wrong is .Err(.Mismatch { path: "$.params.command", .. })
+}
+
+test "a short or relative folder replays, and does not eat words" {
+    for folder in [".", "/w", "work"] {
+        let agent = FakeAgent.new(.AcpV1, [[Beat.Say { text: "work is done. See /w." }]])
+        let (_, recording) = provide { Wire.Fake(agent) } { record(.AcpV1, folder, Ask { prompt: "work" }, [])? }
+        assert replay(Recording.parse(recording.to_text())?)?.text == "work is done. See /w."
+    }
+}
